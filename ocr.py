@@ -24,38 +24,65 @@ def _get_svm():
 
 
 def _ink_roi(image: np.ndarray):
-    """Returns a cropped region containing strong non-background pencil strokes."""
+    """Locate answer strokes while retaining grayscale detail for OCR."""
+    if image is None or image.size == 0:
+        return None, 0.0
     if image.ndim == 3:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    elif image.ndim == 2:
+        gray = image.copy()
     else:
-        gray = image
-    gray = gray[20:-20, 35:-35] if gray.shape[0] > 60 and gray.shape[1] > 100 else gray
+        return None, 0.0
+
+    # The answer crop includes a small safety margin, but perspective warps can
+    # still leave traces of the printed card frame at its outer edges. Exclude
+    # that frame before finding the ink bbox; these are template margins, not
+    # card-aspect-ratio constraints.
+    if gray.shape[0] > 60 and gray.shape[1] > 100:
+        gray = gray[20:-20, 35:-35].copy()
+
+    # Flatten gradual shadows, but do not throw away anti-aliased stroke detail.
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-    # A flat-field correction improves contrast on uneven paper and faint graphite.
     background = cv2.GaussianBlur(blurred, (0, 0), 21)
     corrected = cv2.divide(blurred, np.maximum(background, 1), scale=255)
-    threshold = cv2.adaptiveThreshold(corrected, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                      cv2.THRESH_BINARY_INV, 41, 12)
-    # Reject isolated dust, not connected handwriting strokes.
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(threshold, 8)
-    selected = np.zeros_like(threshold)
-    for i in range(1, n):
-        x,y,w,h,area = stats[i]
-        if area < 8 or (w < 2 and h < 3):
-            continue
-        selected[labels == i] = 255
-    ys, xs = np.where(selected != 0)
-    if len(xs) < 90:
+    block = min(41, min(corrected.shape) // 2 * 2 - 1)
+    if block < 3:
         return None, 0.0
-    x1, x2 = int(xs.min()), int(xs.max())+1
-    y1, y2 = int(ys.min()), int(ys.max())+1
-    pad = 28
-    x1, x2 = max(0,x1-pad), min(gray.shape[1],x2+pad)
-    y1, y2 = max(0,y1-pad), min(gray.shape[0],y2+pad)
-    crop = corrected[y1:y2,x1:x2]
-    fraction = float(np.count_nonzero(selected))/float(selected.size)
-    return crop, fraction
+    threshold = cv2.adaptiveThreshold(
+        corrected, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV, block, 7
+    )
 
+    # Vectorized connected-component filtering. Use this mask only to locate
+    # the glyph; Tesseract receives the corrected grayscale crop, not a lossy
+    # outline/binary rendering of the handwriting.
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(threshold, 8)
+    keep = np.zeros(count, dtype=np.uint8)
+    if count > 1:
+        width = stats[1:, cv2.CC_STAT_WIDTH]
+        height = stats[1:, cv2.CC_STAT_HEIGHT]
+        area = stats[1:, cv2.CC_STAT_AREA]
+        left = stats[1:, cv2.CC_STAT_LEFT]
+        top = stats[1:, cv2.CC_STAT_TOP]
+        valid = ((area >= 8) & (width >= 2) & (height >= 3) &
+                 (left > 2) & (top > 2) &
+                 (left + width < gray.shape[1] - 2) &
+                 (top + height < gray.shape[0] - 2))
+        keep[1:] = valid.astype(np.uint8)
+    selected = keep[labels] * 255
+
+    ys, xs = np.where(selected != 0)
+    if len(xs) < 24:
+        return None, 0.0
+    x1, x2 = int(xs.min()), int(xs.max()) + 1
+    y1, y2 = int(ys.min()), int(ys.max()) + 1
+    pad = max(18, round(min(gray.shape) * 0.035))
+    x1, x2 = max(0, x1 - pad), min(gray.shape[1], x2 + pad)
+    y1, y2 = max(0, y1 - pad), min(gray.shape[0], y2 + pad)
+
+    crop = corrected[y1:y2, x1:x2]
+    density = float(np.count_nonzero(selected)) / float(selected.size)
+    return crop, density
 
 def _svm_digit(crop: np.ndarray):
     svm = _get_svm()
@@ -92,68 +119,125 @@ def _svm_digit(crop: np.ndarray):
     return str(int(pred[0][0]))
 
 
-def _tesseract_candidates(crop: np.ndarray):
+def _tesseract_candidates(crop: np.ndarray, psm: int = 10, threshold: bool = False):
+    """Run one bounded OCR pass; optionally Otsu-threshold a grayscale crop."""
     if not shutil.which('tesseract'):
         return []
-    import pytesseract
-    from PIL import Image
-    # Run bounded, different page segmentation modes; printed text OCR is
-    # not guaranteed to recognise handwriting, so low confidence stays 'review'.
-    image = cv2.copyMakeBorder(crop, 35,35,35,35,cv2.BORDER_CONSTANT,value=255)
-    h,w=image.shape
-    if h<80 or w<80:
-        image=cv2.resize(image,(max(80,w*2),max(80,h*2)),interpolation=cv2.INTER_CUBIC)
-    images = [image]
-    _,bw=cv2.threshold(image,0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
-    images.append(bw)
-    choices=[]
-    for array,psm in [(images[0],10),(images[1],8),(images[1],13)]:
-        try:
-            data=pytesseract.image_to_data(Image.fromarray(array), output_type=pytesseract.Output.DICT,
-                config=f'--oem 1 --psm {psm} -c tessedit_char_whitelist=0123456789', timeout=4)
-            for word,confidence in zip(data['text'],data['conf']):
-                cleaned=re.sub(r'[^0-9]','',word.strip())
-                if cleaned and len(cleaned)<=3:
-                    try:
-                        conf=float(confidence)
-                    except (ValueError,TypeError):
-                        conf=-1
-                    choices.append((cleaned,conf))
-        except (RuntimeError, OSError, Exception):
-            continue
+    try:
+        import pytesseract
+        from PIL import Image
+    except ImportError:
+        return []
+
+    image = cv2.copyMakeBorder(crop, 35, 35, 35, 35,
+                               cv2.BORDER_CONSTANT, value=255)
+    if threshold:
+        _, image = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    height, width = image.shape[:2]
+    if min(height, width) < 80:
+        scale = min(4.0, max(1.0, 80.0 / max(1, min(height, width))))
+        image = cv2.resize(image, (max(1, round(width * scale)), max(1, round(height * scale))),
+                           interpolation=cv2.INTER_CUBIC)
+    config = (f'--oem 1 --psm {int(psm)} '
+              '-c tessedit_char_whitelist=0123456789 '
+              '-c classify_bln_numeric_mode=1')
+    try:
+        data = pytesseract.image_to_data(
+            Image.fromarray(image), output_type=pytesseract.Output.DICT,
+            config=config, timeout=2.5
+        )
+    except Exception:
+        return []
+
+    choices = []
+    for word, confidence in zip(data.get('text', []), data.get('conf', [])):
+        cleaned = re.sub(r'[^0-9]', '', str(word).strip())
+        if cleaned and len(cleaned) <= 3:
+            try:
+                conf = float(confidence)
+            except (ValueError, TypeError):
+                conf = -1.0
+            if conf >= 0:
+                choices.append((cleaned, conf))
     return choices
 
-
 def read_numeric(answer_image: np.ndarray):
-    """Returns {value, suggested, status, confidence, method, note}.
-    A value is returned only when evidence exceeds conservative thresholds.
-    A suggestion is displayed for human verification, never auto-graded.
-    """
+    """Read short numeric answers; ambiguous results remain teacher-review items."""
     crop, density = _ink_roi(answer_image)
     if crop is None:
-        return {'value':None, 'suggested':None, 'status':'review','confidence':0,
-                'method':'no-ink', 'note':'No clearly legible handwriting detected. Write a large answer.'}
-    votes=_tesseract_candidates(crop)
-    svm_value=_svm_digit(crop)
-    votes.sort(key=lambda x:x[1],reverse=True)
-    chosen=None
-    if votes:
-        # Prefer repeat agreement to a single suspicious OCR guess.
-        counts={}
-        for word,conf in votes:
-            counts[word]=counts.get(word,0)+1
-        chosen=max(counts,key=lambda v:(counts[v], max(c for s,c in votes if s==v)))
-        agreeing=[conf for s,conf in votes if s==chosen]
-        if len(agreeing)>=2 and max(agreeing)>=55 and (svm_value is None or svm_value==chosen):
-            return {'value':chosen,'suggested':chosen,'status':'auto','confidence':min(99,round(max(agreeing))),
-                    'method':'OCR agreement','note':'Computer reading: please verify if handwriting is ambiguous.'}
-        if svm_value==chosen and max(agreeing)>=45:
-            return {'value':chosen,'suggested':chosen,'status':'auto','confidence':min(95,round(max(agreeing))),
-                    'method':'OCR + digit model','note':'Computer reading: please verify if handwriting is ambiguous.'}
-    suggestion=chosen or svm_value
-    if chosen and svm_value and chosen != svm_value:
-        return {'value':None,'suggested':chosen,'status':'review','confidence':0,
-                'method':'conflicting OCR','note':f'Handwriting models disagree ({chosen} vs {svm_value}). Teacher review required.'}
-    return {'value':None,'suggested':suggestion,'status':'review','confidence':0,
-            'method':'low-confidence OCR' if suggestion else 'unreadable',
-            'note':'Could not read handwriting confidently. Check the cropped answer and correct it manually.'}
+        return {'value': None, 'suggested': None, 'status': 'review', 'confidence': 0,
+                'method': 'no-ink', 'note': 'No clear answer strokes detected. Check the crop and try again.'}
+
+    # Start with word segmentation: it handles one to three digits and is the
+    # usual path. The grayscale single-character mode is reserved as fallback.
+    primary_votes = _tesseract_candidates(crop, psm=8, threshold=True)
+    primary = max(primary_votes, key=lambda item: item[1]) if primary_votes else None
+    try:
+        svm_value = _svm_digit(crop)
+    except Exception:
+        svm_value = None
+
+    if primary and svm_value == primary[0] and primary[1] >= 45:
+        chosen = primary[0]
+        return {'value': chosen, 'suggested': chosen, 'status': 'auto',
+                'confidence': min(95, round(primary[1])), 'method': 'Tesseract + digit model',
+                'note': 'Computer reading: verify if the handwriting is ambiguous.'}
+
+    # A second segmentation pass supplies the independent OCR agreement used
+    # by the original conservative grading rule.
+    second_votes = _tesseract_candidates(crop, psm=13, threshold=True)
+    second = max(second_votes, key=lambda item: item[1]) if second_votes else None
+    observations = [item for item in (primary, second) if item is not None]
+
+    if primary and second and primary[0] == second[0]:
+        chosen = primary[0]
+        confidence = max(primary[1], second[1])
+        if confidence >= 55 and (svm_value is None or svm_value == chosen):
+            return {'value': chosen, 'suggested': chosen, 'status': 'auto',
+                    'confidence': min(99, round(confidence)), 'method': 'OCR agreement',
+                    'note': 'Computer reading: verify if the handwriting is ambiguous.'}
+        if svm_value == chosen and confidence >= 45:
+            return {'value': chosen, 'suggested': chosen, 'status': 'auto',
+                    'confidence': min(95, round(confidence)), 'method': 'OCR + digit model',
+                    'note': 'Computer reading: verify if the handwriting is ambiguous.'}
+        # Repeated weak/conflicting evidence is review-worthy; another engine
+        # pass cannot turn a low-confidence consensus into trustworthy evidence.
+        return {'value': None, 'suggested': chosen, 'status': 'review', 'confidence': 0,
+                'method': 'conflicting OCR' if svm_value and svm_value != chosen else 'low-confidence OCR',
+                'note': 'Possible reading shown for teacher verification; recognition evidence was insufficient.'}
+
+    if second and svm_value == second[0] and second[1] >= 45:
+        chosen = second[0]
+        return {'value': chosen, 'suggested': chosen, 'status': 'auto',
+                'confidence': min(95, round(second[1])), 'method': 'Tesseract + digit model',
+                'note': 'Computer reading: verify if the handwriting is ambiguous.'}
+
+    # Only ambiguous cases pay for the grayscale single-character fallback.
+    third_votes = _tesseract_candidates(crop, psm=10, threshold=False)
+    third = max(third_votes, key=lambda item: item[1]) if third_votes else None
+    if third is not None:
+        observations.append(third)
+
+    counts = {}
+    for word, confidence in observations:
+        counts.setdefault(word, []).append(confidence)
+    chosen = max(counts, key=lambda value: (len(counts[value]), max(counts[value]))) if counts else None
+    if chosen is not None:
+        agreeing = counts[chosen]
+        confidence = max(agreeing)
+        if len(agreeing) >= 2 and confidence >= 55 and (svm_value is None or svm_value == chosen):
+            return {'value': chosen, 'suggested': chosen, 'status': 'auto',
+                    'confidence': min(99, round(confidence)), 'method': 'OCR agreement',
+                    'note': 'Computer reading: verify if the handwriting is ambiguous.'}
+        if svm_value == chosen and confidence >= 45:
+            return {'value': chosen, 'suggested': chosen, 'status': 'auto',
+                    'confidence': min(95, round(confidence)), 'method': 'OCR + digit model',
+                    'note': 'Computer reading: verify if the handwriting is ambiguous.'}
+        return {'value': None, 'suggested': chosen, 'status': 'review', 'confidence': 0,
+                'method': 'conflicting OCR' if svm_value and svm_value != chosen else 'low-confidence OCR',
+                'note': 'Possible reading shown for teacher verification; recognition evidence was insufficient.'}
+
+    return {'value': None, 'suggested': svm_value, 'status': 'review', 'confidence': 0,
+            'method': 'digit-model suggestion' if svm_value else 'unreadable',
+            'note': 'Could not read the handwriting confidently. Check the crop and correct it manually.'}
+

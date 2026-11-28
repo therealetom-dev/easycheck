@@ -1,0 +1,1584 @@
+
+
+========== cards.py ==========
+"""EasyCheck card geometry. All drawing/reading coordinates use a 1500x700 reference raster.
+Physical dimensions: 150 x 70 mm; orange header 20 mm, left/right/bottom borders 2 mm.
+"""
+from __future__ import annotations
+import io
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+W, H = 1500, 700
+HEADER = 200
+BORDER = 20
+ORANGE_RGB = (235, 123, 24)
+MARKER_X, MARKER_Y, MARKER_SIZE = 43, 25, 132
+BUBBLES = [(782 + 171*i, 120) for i in range(4)]
+BUBBLE_R = 53
+DICT = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+ROOT = Path(__file__).resolve().parent
+FONT_REG = next((p for p in ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', '/usr/share/fonts/TTF/DejaVuSans.ttf'] if Path(p).is_file()), None)
+FONT_BOLD = next((p for p in ['/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', '/usr/share/fonts/TTF/DejaVuSans-Bold.ttf'] if Path(p).is_file()), None)
+
+
+def font(size: int, bold: bool = False):
+    path = FONT_BOLD if bold else FONT_REG
+    return ImageFont.truetype(path, size) if path else ImageFont.load_default()
+
+
+def render_card(student_id: int, name: str | None = None, choice: str | None = None,
+                written: str | None = None) -> Image.Image:
+    if not 1 <= student_id <= 50:
+        raise ValueError('Student ID must be from 1 to 50.')
+    im = Image.new('RGB', (W, H), ORANGE_RGB)
+    d = ImageDraw.Draw(im)
+    d.rectangle((BORDER, HEADER, W-BORDER-1, H-BORDER-1), fill='white')
+
+    # White quiet zone around the actual ArUco code.
+    d.rectangle((30, 12, 188, 169), fill='white')
+    marker = cv2.aruco.generateImageMarker(DICT, student_id - 1, MARKER_SIZE)
+    im.paste(Image.fromarray(marker).convert('RGB'), (MARKER_X, MARKER_Y))
+    d.text((60, 170), f'{student_id:03d}', font=font(24, True), fill='white')
+
+    d.line((706, 20, 706, 185), fill='white', width=5)
+    d.text((218, 24), 'EASYCHECK', font=font(37, True), fill='white')
+    d.text((218, 79), (name or f'STUDENT {student_id:03d}')[:17], font=font(32, True), fill='white')
+    d.text((218, 130), 'ID: ' + str(student_id).zfill(3), font=font(25), fill='white')
+
+    for i, (x, y) in enumerate(BUBBLES):
+        d.text((x - 13, 20), 'ABCD'[i], font=font(40, True), fill='white')
+        d.ellipse((x-BUBBLE_R, y-BUBBLE_R, x+BUBBLE_R, y+BUBBLE_R),
+                  fill='white', outline=(89, 43, 16), width=5)
+        if choice == 'ABCD'[i]:
+            # Used exclusively in synthetic self-test photos, never on printable blanks.
+            for yy in range(y-42, y+43, 9):
+                d.line((x-31, yy, x+31, yy+8), fill=(45, 43, 42), width=7)
+
+    if written is not None:
+        bbox = d.textbbox((0,0), written, font=font(225, True))
+        tw = bbox[2] - bbox[0]
+        d.text(((W-tw)//2, 275), written, font=font(225, True), fill=(50,50,50))
+    return im
+
+
+def pdf_bytes(count: int = 4, start: int = 1) -> bytes:
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+    if count < 1 or start < 1 or start+count-1 > 50:
+        raise ValueError('Can print student IDs 1-50 only.')
+    buf = io.BytesIO()
+    mm = 72.0 / 25.4
+    a4_width, a4_height = 210*mm, 297*mm
+    c = canvas.Canvas(buf, pagesize=(a4_width, a4_height))
+    for i in range(count):
+        if i and i % 3 == 0:
+            c.showPage()
+        sid = start+i
+        y = a4_height-(30 + (i%3)*85 + 70)*mm
+        c.drawImage(ImageReader(render_card(sid)), 30*mm, y,
+                    width=150*mm, height=70*mm)
+        c.setFont('Helvetica', 8)
+        c.drawString(30*mm, y-4.5*mm, f'EasyCheck card #{sid:03d} - CUT along orange edge - Print at 100% scale')
+    c.save()
+    return buf.getvalue()
+
+
+========== ocr.py ==========
+"""Conservative handwriting OCR for the one-digit demo question.
+
+The output is never silently treated as correct if the recognition evidence is weak.
+Tesseract is bundled in deployment. Optional compact SVM (trained on real handwritten
+scikit-learn digits dataset) can independently cross-check it.
+"""
+from __future__ import annotations
+import re
+import shutil
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+_MODEL = None
+
+
+def _get_svm():
+    global _MODEL
+    if _MODEL is None and (ROOT/'assets'/'digits_svm.xml').is_file():
+        _MODEL = cv2.ml.SVM_load(str(ROOT/'assets'/'digits_svm.xml'))
+    return _MODEL
+
+
+def _ink_roi(image: np.ndarray):
+    """Returns a cropped region containing strong non-background pencil strokes."""
+    if image.ndim == 3:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = image
+    gray = gray[20:-20, 35:-35] if gray.shape[0] > 60 and gray.shape[1] > 100 else gray
+    blurred = cv2.GaussianBlur(gray, (3, 3), 0)
+    # A flat-field correction improves contrast on uneven paper and faint graphite.
+    background = cv2.GaussianBlur(blurred, (0, 0), 21)
+    corrected = cv2.divide(blurred, np.maximum(background, 1), scale=255)
+    threshold = cv2.adaptiveThreshold(corrected, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                      cv2.THRESH_BINARY_INV, 41, 12)
+    # Reject isolated dust, not connected handwriting strokes.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(threshold, 8)
+    selected = np.zeros_like(threshold)
+    for i in range(1, n):
+        x,y,w,h,area = stats[i]
+        if area < 8 or (w < 2 and h < 3):
+            continue
+        selected[labels == i] = 255
+    ys, xs = np.where(selected != 0)
+    if len(xs) < 90:
+        return None, 0.0
+    x1, x2 = int(xs.min()), int(xs.max())+1
+    y1, y2 = int(ys.min()), int(ys.max())+1
+    pad = 28
+    x1, x2 = max(0,x1-pad), min(gray.shape[1],x2+pad)
+    y1, y2 = max(0,y1-pad), min(gray.shape[0],y2+pad)
+    crop = corrected[y1:y2,x1:x2]
+    fraction = float(np.count_nonzero(selected))/float(selected.size)
+    return crop, fraction
+
+
+def _svm_digit(crop: np.ndarray):
+    svm = _get_svm()
+    if svm is None:
+        return None
+    gray = crop if crop.ndim == 2 else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV+cv2.THRESH_OTSU)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+    components = []
+    for i in range(1,n):
+        x,y,w,h,area=stats[i]
+        if area>25 and w>2 and h>3:
+            components.append((x,y,w,h,area))
+    if not components:
+        return None
+    # A single 8x8 model is only appropriate for a single symbol.
+    left=min(x for x,_,_,_,_ in components)
+    top=min(y for _,y,_,_,_ in components)
+    right=max(x+w for x,y,w,h,area in components)
+    bottom=max(y+h for x,y,w,h,area in components)
+    bw,bh=right-left,bottom-top
+    if bw<5 or bh<7 or bw>bh*1.8:
+        return None
+    cut = mask[top:bottom,left:right]
+    # Mimic the 8x8 handwritten-digit dataset's centred 6x6 glyph shape.
+    target=np.zeros((32,32),np.uint8)
+    scale=min(23/max(1,bw),23/max(1,bh))
+    shape=(max(1,round(bw*scale)),max(1,round(bh*scale)))
+    res=cv2.resize(cut,shape,interpolation=cv2.INTER_AREA)
+    target[(32-shape[1])//2:(32-shape[1])//2+shape[1],(32-shape[0])//2:(32-shape[0])//2+shape[0]]=res
+    small = cv2.resize(target,(8,8),interpolation=cv2.INTER_AREA).astype(np.float32)
+    feat = ((small/255.0)*16.0).reshape(1,-1)
+    _,pred=svm.predict(feat)
+    return str(int(pred[0][0]))
+
+
+def _tesseract_candidates(crop: np.ndarray):
+    if not shutil.which('tesseract'):
+        return []
+    import pytesseract
+    from PIL import Image
+    # Run bounded, different page segmentation modes; printed text OCR is
+    # not guaranteed to recognise handwriting, so low confidence stays 'review'.
+    image = cv2.copyMakeBorder(crop, 35,35,35,35,cv2.BORDER_CONSTANT,value=255)
+    h,w=image.shape
+    if h<80 or w<80:
+        image=cv2.resize(image,(max(80,w*2),max(80,h*2)),interpolation=cv2.INTER_CUBIC)
+    images = [image]
+    _,bw=cv2.threshold(image,0,255,cv2.THRESH_BINARY+cv2.THRESH_OTSU)
+    images.append(bw)
+    choices=[]
+    for array,psm in [(images[0],10),(images[1],8),(images[1],13)]:
+        try:
+            data=pytesseract.image_to_data(Image.fromarray(array), output_type=pytesseract.Output.DICT,
+                config=f'--oem 1 --psm {psm} -c tessedit_char_whitelist=0123456789', timeout=4)
+            for word,confidence in zip(data['text'],data['conf']):
+                cleaned=re.sub(r'[^0-9]','',word.strip())
+                if cleaned and len(cleaned)<=3:
+                    try:
+                        conf=float(confidence)
+                    except (ValueError,TypeError):
+                        conf=-1
+                    choices.append((cleaned,conf))
+        except (RuntimeError, OSError, Exception):
+            continue
+    return choices
+
+
+def read_numeric(answer_image: np.ndarray):
+    """Returns {value, suggested, status, confidence, method, note}.
+    A value is returned only when evidence exceeds conservative thresholds.
+    A suggestion is displayed for human verification, never auto-graded.
+    """
+    crop, density = _ink_roi(answer_image)
+    if crop is None:
+        return {'value':None, 'suggested':None, 'status':'review','confidence':0,
+                'method':'no-ink', 'note':'No clearly legible handwriting detected. Write a large answer.'}
+    votes=_tesseract_candidates(crop)
+    svm_value=_svm_digit(crop)
+    votes.sort(key=lambda x:x[1],reverse=True)
+    chosen=None
+    if votes:
+        # Prefer repeat agreement to a single suspicious OCR guess.
+        counts={}
+        for word,conf in votes:
+            counts[word]=counts.get(word,0)+1
+        chosen=max(counts,key=lambda v:(counts[v], max(c for s,c in votes if s==v)))
+        agreeing=[conf for s,conf in votes if s==chosen]
+        if len(agreeing)>=2 and max(agreeing)>=55 and (svm_value is None or svm_value==chosen):
+            return {'value':chosen,'suggested':chosen,'status':'auto','confidence':min(99,round(max(agreeing))),
+                    'method':'OCR agreement','note':'Computer reading: please verify if handwriting is ambiguous.'}
+        if svm_value==chosen and max(agreeing)>=45:
+            return {'value':chosen,'suggested':chosen,'status':'auto','confidence':min(95,round(max(agreeing))),
+                    'method':'OCR + digit model','note':'Computer reading: please verify if handwriting is ambiguous.'}
+    suggestion=chosen or svm_value
+    if chosen and svm_value and chosen != svm_value:
+        return {'value':None,'suggested':chosen,'status':'review','confidence':0,
+                'method':'conflicting OCR','note':f'Handwriting models disagree ({chosen} vs {svm_value}). Teacher review required.'}
+    return {'value':None,'suggested':suggestion,'status':'review','confidence':0,
+            'method':'low-confidence OCR' if suggestion else 'unreadable',
+            'note':'Could not read handwriting confidently. Check the cropped answer and correct it manually.'}
+
+
+========== README.md ==========
+# EasyCheck — Working two-device MVP (October 2026)
+
+**Purpose:** Demonstrate a four-card, two-device classroom assessment system. A phone scans cards, a teacher's laptop chooses a question and displays results in the same website. Only **one Output** and **one Scanner** role can be connected simultaneously. No student accounts, paid AI service or cloud database are required.
+
+**What is implemented:**
+
+- Four actual printable 150 x 70 mm EasyCheck cards: 20 mm orange header, 2 mm orange edges, ArUco identifier, 4 writable white MCQ bubbles (A/B/C/D), white answer area.
+- Multiple cards per photo, different positions/rotations, marker identification, perspective correction, independent bubble-centre refinement, MCQ mark detection and automatic grading.
+- Written-number recognition for the math example using **offline Tesseract OCR + a small digit classifier** trained on a real handwritten-digit dataset. It falls back to a visible suggestion and **Teacher Review** when uncertain. It does not claim to reliably understand arbitrary handwriting, fractions, free-text reasoning or full-page working.
+- Two linked browser roles with a six-character pairing code. Teacher chooses between **Math: `2 + 2 = ?` (written answer `4`)** and **Science: Red Planet (MCQ answer `C`)**. Phone automatically changes scan mode; laptop updates roughly within two seconds.
+- Per-question results and summary, per-card crop viewing, teacher corrections, reset that invalidates both devices, emergency PIN, photo upload, live camera capture on HTTPS, and a **Synthetic test scan** button using the actual computer vision code.
+- Single-process memory-only demo: no user or student identity records, no database, and no persistent storage.
+
+## Tonight: test the entire website without physical cards
+
+On your **output device**, open the website and click **Use this device as OUTPUT**. Choose **Math** or **MCQ**; a six-character pairing code appears.
+
+On your **phone**, open the **same URL**. Enter that pairing code and click **Use this device as SCANNER**. The current question appears.
+
+Click **Synthetic test scan** on the phone. You can also use the included `samples/MCQ-example.jpg` and `samples/Math-example.jpg` files in the normal **Choose image > Scan selected photo** flow to test image uploads without taking a new picture. It generates four fictional cards and sends that generated photo through the **same actual image-processing pipeline** as a real upload. The output screen should automatically display 4 results. Try both questions, view each cropped answer, manually change a response, and click **Reset All** to confirm both devices return to the role selector.
+
+This is a software integration test, **not a substitute for tomorrow's paper-and-pencil test**.
+
+## Tomorrow: physical cards
+
+1. Use the included `EasyCheck-4-cards.pdf` (or the website's **Download 4-card PDF** button). **Print at 100% / actual size**, NOT "Fit to page." Three cards are on A4 page 1; one on page 2.
+2. Cut out four cards along the orange edge, glue them flat to cardboard. Do not cover the markers with tape or glossy film. **Do not print your Aseprite sketch as-is:** the generated marker geometry and circles must match this software. You can embellish the backing without changing the front.
+3. For MCQ mode, shade **inside** one white circle (an X inside also works in tests); do not draw rings around the outside. Erase previous choices before the next question.
+4. For the math question, write **one large final answer** in the main white area: preferably `4`. Do work in the notebook. The current OCR does not reliably identify full equations, fractions or paragraphs.
+5. Place the cards on a table (wood/white/dark background all supported in principle), not overlapping, within the phone frame. Use **good lighting**, avoid motion blur, and keep the ArUco marker plus all four orange edges in view.
+6. On the phone, click **Take a photo / choose an image**, then **Scan selected photo**. The scanner shows detected IDs; the output screen shows the grades. A few unreadable cards can be rescanned or manually corrected.
+
+## Easiest public temporary hosting: Render free Web Service
+
+The project contains a `Dockerfile` and `render.yaml` for the [Render free tier](https://render.com/docs/free). It includes the Tesseract OCR executable automatically: no external paid OCR API or account is used.
+
+1. Create a **new GitHub repository**. Upload **the contents of this directory** into the repository root: `server.py`, `vision.py`, `ocr.py`, `cards.py`, `Dockerfile`, `requirements.txt`, `render.yaml`, `static/`, and `assets/`. Do **not** upload only the ZIP as a single file.
+2. In [Render](https://dashboard.render.com), create a new **Web Service** from that repository. Choose **Docker** as the runtime and **Free** for the instance plan. Render detects the `Dockerfile`. Alternatively, choose **New > Blueprint** to use the `render.yaml` file.
+3. If using the Blueprint, provide a **private emergency reset PIN** when asked for `EASYCHECK_RESET_PIN`. If using a normal Web Service, add this variable in Render's environment settings, or the local demo default of `042826` is used (do not use that known default for a publicly shared site).
+4. Wait for the Render deploy to finish. You get an HTTPS URL such as `https://your-app-name.onrender.com`. Open the **same URL on both devices**. HTTPS enables the phone's live camera. The native "Take a photo" button is often even more reliable than continuous live video.
+5. Visit `/health` once to verify the web service is ready: expected `{"status":"ok","vision":"aruco","ocr":"tesseract"}`.
+
+**Important on Render Free:** The service sleeps after around 15 minutes without requests, and its temporary memory is lost on restarts or redeploys. When actively open, both devices poll the server, keeping it awake. **Open the site well before the demo**, keep the output tab open, and reset/re-pair if the host restarts. Free hosting cannot give production-level uptime guarantees. Run one Uvicorn worker because both devices share one in-memory state.
+
+If Render reports insufficient memory, use a smaller JPEG photo with four cards; the backend already caps processing to about 10 megapixels and a 3600-pixel longest edge to reduce memory usage.
+
+## Alternative: run on your Arch Linux laptop
+
+In your fish shell, from the extracted `easycheck-live` directory:
+
+```fish
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+sudo pacman -S --needed tesseract tesseract-data-eng
+.venv/bin/uvicorn server:app --host 0.0.0.0 --port 5000 --workers 1
+```
+
+Open `http://127.0.0.1:5000` from the laptop. The phone can upload a photo on the same Wi-Fi through `http://YOUR_LAPTOP_IP:5000`, but **browser live camera usually requires HTTPS**. Use Render for two-device public HTTPS access.
+
+### Diagnostic command (fish, shows output and copies to clipboard)
+
+```fish
+.venv/bin/python -m pytest -q 2>&1 | tee /tmp/easycheck-tests.txt
+wl-copy < /tmp/easycheck-tests.txt
+```
+
+`pytest` is required for the optional local test suite; install it using `.venv/bin/pip install pytest` if necessary. The deployment server itself does not require pytest.
+
+## Source layout
+
+| File | Purpose |
+| --- | --- |
+| `server.py` | Two-device web server, pairing, live results, questions, reset, corrections |
+| `vision.py` | ArUco identification, perspective correction, MCQ mark reading, synthetic camera photos |
+| `ocr.py` | Constrained handwritten-number recognition + uncertainty handling |
+| `cards.py` | Card dimensions, images and exact-size PDF export |
+| `assets/digits_svm.xml` | Small secondary digit classifier (trained offline, included) |
+| `static/index.html`, `static/app.js` | Simple browser interface for phone and laptop |
+| `tests/test_end_to_end.py` | End-to-end and vision regression tests |
+| `Dockerfile`, `render.yaml` | Free-host deployment |
+| `train_digit_model.py` | Optional offline model retraining (requires scikit-learn) |
+
+## Reliability boundaries
+
+The automated tests cover photo uploads, four unique printed cards, simultaneous MCQ choices, blank/double-mark review behaviour, JPEG compression, rotated photographs, reduced brightness, both role sessions, pairing/reset, teacher overrides and question changes. The **true reliability of actual pencil handwriting in classroom lighting has not been established**. Tesseract alone is not a state-of-the-art handwritten math interpreter, and the small SVM model trained on the scikit-learn/UCI optical handwritten digits dataset is only a supporting check. Any ambiguous reading must go to teacher review rather than becoming an unverified grade.
+
+This is a public prototype with basic pairing, **not a secure student-information system**. Use anonymous card numbers and avoid uploading actual students' names or confidential answers.
+
+
+========== Dockerfile ==========
+FROM python:3.11-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
+    OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OPENCV_LOG_LEVEL=ERROR
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr tesseract-ocr-eng libglib2.0-0 libgl1 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+EXPOSE 10000
+CMD ["sh", "-c", "exec uvicorn server:app --host 0.0.0.0 --port ${PORT:-10000} --workers 1"]
+
+
+========== render.yaml ==========
+services:
+  - type: web
+    name: easycheck-demo
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: EASYCHECK_RESET_PIN
+        sync: false  # Set a private PIN once in the Render setup form.
+
+
+========== requirements.txt ==========
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+python-multipart>=0.0.9,<1
+opencv-contrib-python-headless>=4.8,<5
+numpy>=1.24,<3
+pillow>=10,<13
+pillow-heif>=0.18,<2
+pytesseract>=0.3.10,<1
+reportlab>=4,<5
+
+
+========== server.py ==========
+"""EasyCheck MVP: a single output browser plus one paired phone scanner.
+
+All data are temporary in memory. Run as ONE Uvicorn worker. The prototype is
+intended for four anonymous numbered cards, not real student identity records.
+"""
+from __future__ import annotations
+import io
+import os
+import secrets
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Annotated
+
+import cv2
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+
+from cards import pdf_bytes
+from vision import PhotoError, decode_photo, jpeg_bytes, scan_image, synthetic_photo
+
+BASE=Path(__file__).resolve().parent
+app=FastAPI(title='EasyCheck MVP',docs_url=None,redoc_url=None)
+app.mount('/static',StaticFiles(directory=str(BASE/'static')),name='static')
+ADMIN_PIN=os.environ.get('EASYCHECK_RESET_PIN','042826')
+QUESTION={
+    'math': {'id':'math','title':'Math — 2 + 2 = ?', 'prompt':'2 + 2 = ?',
+             'type':'written','answer':'4',
+             'instruction':'Write the FINAL answer large in the white area. Use your notebook for working.'},
+    'mcq': {'id':'mcq','title':'Science — Which planet is the Red Planet?',
+            'prompt':'Which planet is known as the Red Planet? A: Earth · B: Venus · C: Mars · D: Jupiter',
+            'type':'mcq','answer':'C',
+            'instruction':'Shade ONE white circle (A, B, C or D) in the orange header.'},
+}
+_lock=threading.RLock()
+_roles={'output':None,'scanner':None}
+_pair_code=None
+_active=None
+_generation=0
+_seq=0
+_results={'math':{},'mcq':{}}
+_crops={'math':{},'mcq':{}}
+_last_scan=None
+_last_overlay=None
+_capture_id=0
+
+
+class Claim(BaseModel):
+    role: str
+    code: str = ''
+
+class Select(BaseModel):
+    id: str
+
+class Correction(BaseModel):
+    id: int
+    answer: str = ''
+
+class Reset(BaseModel):
+    pin: str = ''
+
+
+def error(message: str,status=400):
+    raise HTTPException(status_code=status,detail=message)
+
+
+def caller(request:Request):
+    auth=request.headers.get('Authorization','')
+    if not auth.startswith('Bearer '):
+        return None
+    supplied=auth[7:]
+    for role,token in _roles.items():
+        if token and secrets.compare_digest(token,supplied):
+            return role
+    return None
+
+
+def require(request:Request,role: str|None=None):
+    with _lock:
+        actual=caller(request)
+    if actual is None:
+        error('Session ended or server restarted. Please choose your role again.',401)
+    if role and actual!=role:
+        error(f'Only the {role} device can do that.',403)
+    return actual
+
+
+def grade(value,status,qid):
+    if value is None or status=='review':
+        return 'review'
+    return 'correct' if str(value).strip()==QUESTION[qid]['answer'] else 'incorrect'
+
+
+@app.middleware('http')
+async def headers(request:Request,call_next):
+    response=await call_next(request)
+    if request.url.path.startswith('/api/'):
+        response.headers['Cache-Control']='no-store'
+        response.headers['X-Content-Type-Options']='nosniff'
+    return response
+
+
+@app.get('/')
+def index():
+    return FileResponse(BASE/'static'/'index.html')
+
+
+@app.get('/health')
+def health():
+    return {'status':'ok','vision':'aruco' if hasattr(cv2,'aruco') else 'missing',
+            'ocr':'tesseract' if shutil.which('tesseract') else 'not installed'}
+
+
+@app.get('/cards.pdf')
+def cards(count:int=4,start:int=1):
+    try:
+        raw=pdf_bytes(count,start)
+    except ValueError as e:
+        error(str(e))
+    return StreamingResponse(io.BytesIO(raw),media_type='application/pdf',
+              headers={'Content-Disposition':f'attachment; filename="EasyCheck-{count}-cards.pdf"'})
+
+
+@app.get('/api/availability')
+def availability():
+    with _lock:
+        return {'output_busy':_roles['output'] is not None,
+                'scanner_busy':_roles['scanner'] is not None}
+
+
+@app.post('/api/claim')
+def claim(info:Claim):
+    global _pair_code,_seq
+    role=info.role
+    if role not in _roles:
+        error('Choose output or scanner.')
+    with _lock:
+        if _roles[role]:
+            error('That role is already occupied. Use Reset Devices or the emergency reset PIN.',409)
+        if role=='scanner':
+            if _roles['output'] is None:
+                error('Choose the output device first.',409)
+            code=info.code.strip().upper()
+            if not code or not secrets.compare_digest(code,_pair_code):
+                error('Wrong pairing code. Read the code displayed on the output device.',403)
+        else:
+            _pair_code=''.join(secrets.choice('23456789ABCDEFGHJKLMNPQRSTUVWXYZ') for _ in range(6))
+        token=secrets.token_urlsafe(32)
+        _roles[role]=token
+        _seq+=1
+        return {'role':role,'token':token}
+
+
+@app.get('/api/state')
+def state(request:Request):
+    with _lock:
+        role=caller(request)
+        if role is None:
+            error('Session ended or server restarted. Choose your role again.',401)
+        q=QUESTION.get(_active) if _active else None
+        current=_results[_active] if _active else {}
+        public_q={k:{name:val for name,val in item.items() if name!='answer'}
+                  for k,item in QUESTION.items()}
+        data={'role':role,'active':(q if role=='output' else
+                                   ({k:v for k,v in q.items() if k!='answer'} if q else None)),
+              'questions':public_q,'version':_seq,'paired':_roles['scanner'] is not None,
+              'last_scan':_last_scan,'count':len(current)}
+        if role=='output':
+            data.update(code=_pair_code,
+                        results=[dict(v) for _,v in sorted(current.items())],
+                        summary={key:sum(v['grade']==key for v in current.values())
+                                 for key in ('correct','incorrect','review')},
+                        capture_id=_capture_id)
+        return data
+
+
+@app.post('/api/question')
+def select(info:Select,request:Request):
+    global _active,_seq,_last_scan,_last_overlay,_capture_id
+    require(request,'output')
+    if info.id not in QUESTION:
+        error('Choose one of the two example questions.')
+    with _lock:
+        _active=info.id
+        _last_scan=None
+        _last_overlay=None
+        _capture_id+=1
+        _seq+=1
+        return {'ok':True,'question':QUESTION[info.id]}
+
+
+def process_capture(image,token,origin='photo'):
+    global _seq,_last_scan,_last_overlay,_capture_id
+    with _lock:
+        actual=next((k for k,v in _roles.items() if v and secrets.compare_digest(v,token)),None)
+        if actual!='scanner':
+            error('Scanner session ended. Please reconnect.',401)
+        qid=_active
+        generation=_generation
+    if not qid:
+        error('Select a question on the output device first.',409)
+    try:
+        cards,overlay,diagnostics=scan_image(image,QUESTION[qid]['type'])
+        jpeg=jpeg_bytes(overlay,quality=76,max_width=1400)
+    except (cv2.error,ValueError,PhotoError) as e:
+        error('Image processing failed: '+str(e),422)
+    with _lock:
+        actual=next((k for k,v in _roles.items() if v and secrets.compare_digest(v,token)),None)
+        if actual!='scanner' or _active!=qid or generation!=_generation:
+            error('Question or device session changed during scan. Rescan the current question.',409)
+        accepted=[]
+        for obs in cards:
+            row={'id':obs['id'],'answer':obs['value'],'suggested':obs.get('suggested'),
+                 'status':obs['status'],'confidence':obs['confidence'],
+                 'grade':grade(obs['value'],obs['status'],qid),
+                 'source':'automatic scan' if obs['status']=='auto' else 'needs teacher review',
+                 'note':obs['note'],'updated':int(time.time()),
+                 'method':obs.get('method','bubble analysis')}
+            _results[qid][obs['id']]=row
+            _crops[qid][obs['id']]=obs['crop_bytes']
+            accepted.append({'id':obs['id'],'answer':row['answer'],'status':row['status'],
+                             'suggested':row['suggested']})
+        _capture_id+=1
+        _last_overlay=jpeg
+        _last_scan={'question_id':qid,'count':len(accepted),'ids':[v['id'] for v in accepted],
+                    'markers_found':diagnostics['markers_found'],'notes':diagnostics['notes'],
+                    'origin':origin,'at':int(time.time())}
+        _seq+=1
+        return {'ok':True,'cards':accepted,'diagnostics':diagnostics,
+                'capture_id':_capture_id,'question_id':qid}
+
+
+@app.post('/api/scan')
+async def photo_scan(request:Request,photo:Annotated[UploadFile,File()]):
+    require(request,'scanner')
+    if not photo.filename:
+        error('Choose a photo first.')
+    raw=await photo.read(22*1024*1024+1)
+    if len(raw)>22*1024*1024:
+        error('Photo exceeds 22 MB. Use a normal JPEG photo.',413)
+    try:
+        image=await run_in_threadpool(decode_photo,raw)
+    except PhotoError as e:
+        error(str(e),422)
+    token=request.headers['Authorization'][7:]
+    return await run_in_threadpool(process_capture,image,token,'photo')
+
+
+@app.post('/api/demo-scan')
+async def demo_scan(request:Request):
+    require(request,'scanner')
+    with _lock:
+        qid=_active
+    if not qid:
+        error('Select a question on the output device first.',409)
+    token=request.headers['Authorization'][7:]
+    image=await run_in_threadpool(synthetic_photo,QUESTION[qid]['type'])
+    return await run_in_threadpool(process_capture,image,token,'synthetic test')
+
+
+@app.get('/api/overlay')
+def last_overlay(request:Request):
+    require(request)
+    with _lock:
+        data=_last_overlay
+    if not data:
+        error('No scan image yet.',404)
+    return StreamingResponse(io.BytesIO(data),media_type='image/jpeg')
+
+
+@app.get('/api/crop/{student_id}')
+def crop(student_id:int,request:Request):
+    require(request,'output')
+    with _lock:
+        data=_crops.get(_active,{}).get(student_id)
+    if not data:
+        error('Answer image not found.',404)
+    return StreamingResponse(io.BytesIO(data),media_type='image/jpeg')
+
+
+@app.post('/api/correct')
+def correct(info:Correction,request:Request):
+    global _seq
+    require(request,'output')
+    with _lock:
+        qid=_active
+        if not qid or info.id not in _results[qid]:
+            error('Student not found in the current question. Scan the card first.',404)
+        text=info.answer.strip().upper()
+        if qid=='mcq':
+            if text not in ('','A','B','C','D'):
+                error('MCQ answer must be A, B, C or D.')
+        elif text and (not text.isascii() or not text.isdigit() or len(text)>3):
+            error('The current written-answer prototype supports 0–999 only.')
+        row=_results[qid][info.id]
+        row['answer']=text or None
+        row['status']='manual' if text else 'review'
+        row['grade']=grade(text or None,row['status'],qid)
+        row['confidence']=100 if text else 0
+        row['source']='teacher correction' if text else 'needs teacher review'
+        row['note']='Manually verified by teacher.' if text else 'Marked for teacher review.'
+        row['updated']=int(time.time())
+        _seq+=1
+        return {'ok':True,'result':dict(row)}
+
+
+@app.post('/api/clear-results')
+def clear(request:Request):
+    global _seq,_last_scan
+    require(request,'output')
+    with _lock:
+        if not _active:
+            error('Select a question first.',409)
+        _results[_active].clear()
+        _crops[_active].clear()
+        _last_scan=None
+        _seq+=1
+        return {'ok':True}
+
+
+@app.post('/api/release')
+def release(request:Request):
+    global _pair_code,_seq
+    with _lock:
+        role=caller(request)
+        if role is None:
+            error('Already disconnected.',401)
+        _roles[role]=None
+        if role=='output':
+            _roles['scanner']=None
+            _pair_code=None
+        _seq+=1
+        return {'ok':True}
+
+
+@app.post('/api/reset')
+def reset(info:Reset,request:Request):
+    global _pair_code,_active,_generation,_seq,_results,_crops,_last_scan,_last_overlay,_capture_id
+    with _lock:
+        authorised=(caller(request)=='output')
+        if not authorised and not (ADMIN_PIN and secrets.compare_digest(info.pin,ADMIN_PIN)):
+            error('Only the output device or the emergency reset PIN can reset.',403)
+        for role in _roles:
+            _roles[role]=None
+        _pair_code=None
+        _active=None
+        _generation+=1
+        _results={'math':{},'mcq':{}}
+        _crops={'math':{},'mcq':{}}
+        _last_scan=None
+        _last_overlay=None
+        _capture_id+=1
+        _seq+=1
+        return {'ok':True}
+
+
+========== static/app.js ==========
+'use strict';
+const $ = (id) => document.getElementById(id);
+let credential = localStorage.getItem('easycheck_credential') || '';
+let role = localStorage.getItem('easycheck_role') || '';
+let version = -1;
+let lastCapture = -1;
+let currentQuestion = '';
+let currentState = null;
+let videoStream = null;
+let busy = false;
+let polling = false;
+
+const escapeHTML = (s) => String(s ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const msg = (s,err=false) => { $('notice').textContent=s; $('notice').className = err?'error':'ok'; };
+const auth = () => credential ? {'Authorization':'Bearer '+credential} : {};
+
+async function requestAPI(path, {method='GET', body=null, isForm=false}={}) {
+  const headers = auth();
+  const options = {method, headers, cache:'no-store'};
+  if (body !== null) {
+    if (isForm) options.body=body;
+    else { headers['Content-Type']='application/json'; options.body=JSON.stringify(body); }
+  }
+  let response;
+  try { response=await fetch(path,options); }
+  catch { throw new Error('Cannot reach server. Check internet or free-host wake-up, then retry.'); }
+  const type=response.headers.get('content-type')||'';
+  const data=type.includes('application/json') ? await response.json() : await response.text();
+  if (!response.ok) {
+    if (response.status===401 && role) disconnect('Session ended. Choose a device role again.');
+    throw new Error(data.detail || data.error || 'Request failed ('+response.status+').');
+  }
+  return data;
+}
+
+function disconnect(text='') {
+  credential='';role='';version=-1;currentQuestion='';currentState=null;
+  localStorage.removeItem('easycheck_credential');localStorage.removeItem('easycheck_role');
+  stopCamera();
+  showPage();
+  if(text) msg(text,true);
+  refreshAvailability();
+}
+
+function showPage() {
+  $('landing').classList.toggle('hidden',!!role);
+  $('output').classList.toggle('hidden',role!=='output');
+  $('scanner').classList.toggle('hidden',role!=='scanner');
+}
+
+async function refreshAvailability() {
+  try {
+    const x=await requestAPI('/api/availability');
+    $('occupied').textContent = `Current roles: Output ${x.output_busy?'occupied':'available'} · Scanner ${x.scanner_busy?'occupied':'available'}`;
+  } catch(e) { $('occupied').textContent=e.message; }
+}
+
+async function claim(target) {
+  const code=target==='scanner' ? $('pair-input').value.trim().toUpperCase() : '';
+  try {
+    const data=await requestAPI('/api/claim',{method:'POST',body:{role:target,code}});
+    credential=data.token;role=data.role;version=-1;
+    localStorage.setItem('easycheck_credential',credential);
+    localStorage.setItem('easycheck_role',role);
+    msg('');showPage();await poll();
+  } catch(e) { msg(e.message,true); }
+}
+
+async function poll() {
+  if(!credential || polling) return;
+  polling=true;
+  try {
+    const s=await requestAPI('/api/state');
+    if(s.version!==version || s.active?.id!==currentQuestion) {
+      version=s.version;
+      currentQuestion=s.active?.id||'';
+      currentState=s;
+      if(role==='output') paintOutput(s);
+      if(role==='scanner') paintScanner(s);
+    }
+  } catch(e) {
+    if(role) $('notice').textContent=e.message;
+  } finally { polling=false; }
+}
+
+function paintOutput(s) {
+  $('pair-code').textContent=s.code||'------';
+  $('paired-status').textContent=s.paired?'Scanner connected':'Waiting for scanner to connect';
+  $('paired-status').className=s.paired?'ok':'muted';
+  const q=s.active;
+  for(const [id,button] of [['math','pick-math'],['mcq','pick-mcq']]) {
+    $(button).className='card-button '+(q?.id===id?'selected':'secondary');
+  }
+  $('active-output-question').textContent=q?('Selected: '+q.prompt):'No question selected. Choose one above.';
+  $('teacher-key').textContent=q?('Expected answer: '+q.answer+' · '+q.instruction):'';
+  const sum=s.summary||{correct:0,incorrect:0,review:0};
+  $('stats').textContent=q?`${s.count} cards · ${sum.correct} correct · ${sum.incorrect} incorrect · ${sum.review} review`:'Select a question first.';
+  const ls=s.last_scan;
+  $('last-scan-output').textContent=ls ? `Last ${ls.origin}: ${ls.count} cards (marker detections: ${ls.markers_found}). ${ls.notes.join(' ')}` : '';
+  const rows=s.results||[];
+  const html=rows.map(a=>{
+    const shown=a.answer ?? (a.suggested ? `? ${a.suggested}`:'—');
+    const gradeClass=a.grade==='correct'?'ok':a.grade==='incorrect'?'bad':'review';
+    const editor=q?.type==='mcq'?
+      `<select data-id="${a.id}" aria-label="Correct response for student ${a.id}">
+         <option value="" ${a.answer==null?'selected':''}>Review</option>
+         ${'ABCD'.split('').map(x=>`<option value="${x}" ${a.answer===x?'selected':''}>${x}</option>`).join('')}
+       </select>` :
+      `<input data-id="${a.id}" type="text" inputmode="numeric" maxlength="3" size="3" value="${escapeHTML(a.answer??'')}" aria-label="Correct answer for student ${a.id}">`;
+    return `<tr><td>${a.id}</td><td>${escapeHTML(shown)}<br><span class="small muted">${escapeHTML(a.source)}</span></td>
+      <td class="${gradeClass}"><strong>${escapeHTML(a.grade)}</strong><br><span class="small">${escapeHTML(a.note)}</span></td>
+      <td>${editor}<button class="secondary" data-save="${a.id}">Save</button></td>
+      <td><button class="secondary" data-crop="${a.id}">View crop</button></td></tr>`;
+  }).join('');
+  $('results').innerHTML=html || '<tr><td colspan="5" class="muted">No scans for this question yet.</td></tr>';
+  // Image retrieval only happens on demand, rather than on every 1.5s poll.
+  if(s.capture_id!==lastCapture) { lastCapture=s.capture_id; $('output-overlay').classList.add('hidden'); }
+}
+
+function paintScanner(s) {
+  const q=s.active;
+  $('scanner-question').textContent=q?`Current question: ${q.prompt}`:'Waiting for the output device to choose a question...';
+  $('scanner-instruction').textContent=q?q.instruction:'';
+  $('send-photo').disabled=!q||busy;
+  $('demo-scan').disabled=!q||busy;
+  $('scan-video').disabled=!q||busy;
+  const last=s.last_scan;
+  if(last) {
+    $('scan-status').textContent=`Last scan (${last.origin}): ${last.count} card(s) found: ${last.ids.join(', ')||'none'}. ${last.notes.join(' ')}`;
+  }
+}
+
+async function choose(id) {
+  try { await requestAPI('/api/question',{method:'POST',body:{id}}); await poll(); }
+  catch(e) { msg(e.message,true); }
+}
+
+async function getImage(url,img) {
+  const r=await fetch(url,{headers:auth(),cache:'no-store'});
+  if(!r.ok) throw Error('Image is no longer available.');
+  const blob=await r.blob();
+  const obj=URL.createObjectURL(blob);
+  const old=img.dataset.objectUrl;
+  img.src=obj;img.dataset.objectUrl=obj;
+  img.classList.remove('hidden');
+  if(old) URL.revokeObjectURL(old);
+}
+
+async function preparePhoto(file) {
+  // Reduce 48 MP phone photos BEFORE upload to protect free-host memory.
+  // The four-card MVP still gets ample detail at 3600px longest edge.
+  if(typeof createImageBitmap !== 'function') return file;
+  try {
+    const bitmap=await createImageBitmap(file);
+    const w=bitmap.width,h=bitmap.height;
+    const factor=Math.min(1,3600/Math.max(w,h),Math.sqrt(10_000_000/(w*h)));
+    if(factor>=.999) { bitmap.close?.();return file; }
+    const c=document.createElement('canvas');
+    c.width=Math.max(1,Math.round(w*factor));c.height=Math.max(1,Math.round(h*factor));
+    c.getContext('2d').drawImage(bitmap,0,0,c.width,c.height);
+    bitmap.close?.();
+    const resized=await new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.94));
+    return resized||file;
+  }catch{return file;}
+}
+
+async function sendScan(useSynthetic=false,blob=null) {
+  if(busy)return;
+  busy=true;
+  $('send-photo').disabled=true; $('demo-scan').disabled=true; $('scan-video').disabled=true;
+  const status=$('scan-status');status.textContent='Processing image... Do not close this page.';
+  try {
+    let data;
+    if(useSynthetic) data=await requestAPI('/api/demo-scan',{method:'POST'});
+    else {
+      let f=blob||$('file').files[0];
+      if(!f) throw Error('Take a photo or choose an image first.');
+      status.textContent='Preparing full-quality image for upload...';
+      const prepared=await preparePhoto(f);
+      const body=new FormData();body.append('photo',prepared,prepared!==f?'resized-camera.jpg':(blob?'camera.jpg':f.name));
+      status.textContent='Uploading and reading cards...';
+      data=await requestAPI('/api/scan',{method:'POST',body,isForm:true});
+    }
+    const d=data.diagnostics;
+    const lines=[`Scan finished: ${d.cards_accepted} card(s) recognised, ${d.markers_found} markers detected.`];
+    if(data.cards.length) lines.push('IDs: '+data.cards.map(a=>`${a.id}: ${a.answer??(a.suggested?'review ('+a.suggested+'?)':'review')}`).join(' · '));
+    if(d.notes.length) lines.push(...d.notes);
+    if(d.cards_accepted===0) lines.push('Try a closer, sharper photo. The ArUco code and the entire card must be visible.');
+    status.textContent=lines.join('\n');
+    status.className=d.cards_accepted?'ok status':'error status';
+    await getImage('/api/overlay',$('scan-overlay'));
+    await poll();
+  } catch(e) { status.textContent=e.message;status.className='error status'; }
+  finally { busy=false; $('send-photo').disabled=!currentQuestion; $('demo-scan').disabled=!currentQuestion; $('scan-video').disabled=!currentQuestion; }
+}
+
+async function startCamera() {
+  try {
+    if(!navigator.mediaDevices?.getUserMedia) throw Error('Live camera needs HTTPS (or localhost). You can still take a photo using the file input above.');
+    stopCamera();
+    const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:3840},height:{ideal:2160}}});
+    videoStream=stream;
+    $('video').srcObject=stream;
+    $('video').classList.remove('hidden');
+    $('scan-video').classList.remove('hidden');
+    await $('video').play();
+    $('scan-status').textContent=`Live camera ready: ${$('video').videoWidth}×${$('video').videoHeight}.`;
+  } catch(e) { $('scan-status').textContent=e.message; }
+}
+
+function stopCamera() {
+  if(videoStream) videoStream.getTracks().forEach(t=>t.stop());
+  videoStream=null;
+  $('video').srcObject=null;
+  $('video').classList.add('hidden');$('scan-video').classList.add('hidden');
+}
+
+async function captureVideo() {
+  const v=$('video');
+  if(!videoStream || !v.videoWidth) { $('scan-status').textContent='Camera not ready.';return; }
+  const c=document.createElement('canvas');
+  c.width=v.videoWidth;c.height=v.videoHeight;
+  c.getContext('2d').drawImage(v,0,0);
+  const blob=await new Promise(resolve=>c.toBlob(resolve,'image/jpeg',.94));
+  if(blob)await sendScan(false,blob);
+}
+
+async function correct(id) {
+  const editor=$('results').querySelector(`[data-id="${id}"]`);
+  try {
+    await requestAPI('/api/correct',{method:'POST',body:{id,answer:editor?.value||''}});
+    await poll();msg('Teacher correction saved.');
+  }catch(e){msg(e.message,true);}
+}
+
+async function viewCrop(id) {
+  try {
+    await getImage(`/api/crop/${id}`,$('crop-img'));
+    $('crop-title').textContent='Card '+id+' — written answer image';
+    $('crop-dialog').showModal();
+  } catch(e) { msg(e.message,true); }
+}
+
+async function resetAll(isEmergency=false) {
+  if(!confirm('Log out BOTH devices and ERASE every recorded answer?'))return;
+  try {
+    const pin=isEmergency?$('emergency-pin').value:'';
+    await requestAPI('/api/reset',{method:'POST',body:{pin}});
+    disconnect('Both device roles reset; all answers cleared.');
+  } catch(e) {msg(e.message,true);}
+}
+
+async function leave() {
+  try {await requestAPI('/api/release',{method:'POST'});} catch(e) { /* already disconnected */ }
+  disconnect('Device role released.');
+}
+
+$('join-output').onclick=()=>claim('output');
+$('join-scanner').onclick=()=>claim('scanner');
+$('pick-math').onclick=()=>choose('math');
+$('pick-mcq').onclick=()=>choose('mcq');
+$('send-photo').onclick=()=>sendScan(false);
+$('demo-scan').onclick=()=>sendScan(true);
+$('start-camera').onclick=startCamera;
+$('stop-camera').onclick=stopCamera;
+$('scan-video').onclick=captureVideo;
+$('clear-results').onclick=async()=>{if(confirm('Erase responses for the selected question?')){try{await requestAPI('/api/clear-results',{method:'POST'});await poll();}catch(e){msg(e.message,true);}}};
+$('reset-output').onclick=()=>resetAll(false);
+$('emergency-reset').onclick=()=>resetAll(true);
+$('leave-output').onclick=leave;
+$('leave-scanner').onclick=leave;
+$('show-overlay').onclick=async()=>{ try { await getImage('/api/overlay',$('output-overlay-img'));$('output-overlay').classList.remove('hidden'); } catch(e) {msg(e.message,true);} };
+$('results').addEventListener('click',e=>{
+  const save=e.target.closest('[data-save]');const crop=e.target.closest('[data-crop]');
+  if(save)correct(Number(save.dataset.save));
+  if(crop)viewCrop(Number(crop.dataset.crop));
+});
+$('close-crop').onclick=()=>$('crop-dialog').close();
+$('pair-input').addEventListener('keydown',e=>{if(e.key==='Enter')claim('scanner')});
+
+async function init() {
+  showPage();
+  if(credential)await poll();
+  else await refreshAvailability();
+  setInterval(()=>{ if(credential)poll(); else refreshAvailability(); }, 1600);
+}
+init();
+
+
+========== static/index.html ==========
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EasyCheck Prototype</title>
+<style>
+  :root { color-scheme: light; }
+  body { font-family: Arial, Helvetica, sans-serif; max-width: 920px; margin: 16px auto; padding: 0 12px; background: #f8f8f8; color: #222; }
+  h1 { color: #c7610b; margin-bottom: 4px; }
+  h2 { margin-top: 6px; font-size: 21px; }
+  section { background: white; border: 1px solid #ccc; border-radius: 5px; padding: 15px; margin: 14px 0; }
+  button, input, select { padding: 10px; font: inherit; margin: 4px 3px 4px 0; }
+  button { background: #e47c1f; color: #fff; border: 1px solid #a34e00; border-radius: 3px; cursor: pointer; }
+  button.secondary { background: white; border: 1px solid #999; color: #222; }
+  button:disabled { background: #ddd; color: #777; cursor: not-allowed; border-color: #ccc; }
+  button.selected { background: #914409; }
+  button.danger { background: #8d2525; border-color: #8d2525; }
+  input[type=text],input[type=password] { border: 1px solid #aaa; border-radius: 3px; }
+  .hidden { display: none !important; }
+  .muted { color: #656565; }
+  .code { letter-spacing: .17em; font-size: 30px; font-weight: 700; background: #f5e9df; display: inline-block; padding: 8px 15px; }
+  .ok { color: #147333; } .bad { color: #a31d1d; } .review { color: #956500; }
+  .error { color: #a31d1d; font-weight: bold; } .status { white-space: pre-wrap; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  th,td { border-bottom: 1px solid #ddd; padding: 8px 5px; text-align: left; vertical-align: middle; }
+  .scroll { overflow-x: auto; }
+  .stats { font-weight: bold; font-size: 18px; }
+  video,img { width: 100%; max-height: 400px; object-fit: contain; background: #eee; }
+  .small { font-size: 13px; }
+  .tag { display:inline-block; padding:4px 7px; background:#f2f2f2; border:1px solid #ddd; }
+  .row { display:flex; flex-wrap:wrap; align-items:center; gap:7px; }
+  #file { max-width:95%; }
+  .card-button { text-align: left; white-space: normal; }
+  @media(max-width:620px) { h1{font-size:25px;} button{min-height:40px;} .code{font-size:23px;} table{font-size:12px;} }
+</style>
+</head>
+<body>
+<header><h1>EasyCheck</h1><div class="muted">Two-device classroom assessment prototype · Four reusable cards · No accounts</div></header>
+<div id="notice" role="status" class="status"></div>
+
+<div id="landing">
+  <section>
+    <h2>Choose this device's role</h2>
+    <p><strong>Output device</strong> — a laptop or screen that selects the question and displays student results.</p>
+    <button id="join-output">Use this device as OUTPUT</button>
+    <hr>
+    <p><strong>Scanner device</strong> — your phone takes pictures and sends results to the output device.</p>
+    <label>Pairing code from output device: <input id="pair-input" type="text" maxlength="6" placeholder="ABC123" autocapitalize="characters" style="width:110px"></label>
+    <button id="join-scanner">Use this device as SCANNER</button>
+    <p id="occupied" class="muted small"></p>
+  </section>
+  <section>
+    <h2>Printable cards</h2>
+    <p>Print four cards at <strong>100% / actual size</strong> (150 × 70 mm). Cut along the orange edges, then glue onto cardboard. <strong>Use these generated cards:</strong> the ArUco pattern and MCQ locations must match the software.</p>
+    <a href="/cards.pdf?count=4"><button>Download 4-card PDF</button></a>
+    <p class="small muted">This PDF uses two A4 pages (three cards + one card). Printed at actual size, not fit-to-page.</p>
+  </section>
+  <section>
+    <h2>Emergency reset</h2>
+    <p>If either device is stuck in a role, enter the reset PIN to log out both devices and clear all answers.</p>
+    <input id="emergency-pin" type="password" placeholder="Reset PIN" autocomplete="off">
+    <button id="emergency-reset" class="danger">Reset all devices</button>
+  </section>
+</div>
+
+<div id="output" class="hidden">
+  <section>
+    <div class="row"><h2 style="margin:0">Output device</h2><span class="tag">Teacher screen</span></div>
+    <p>Open this same website on your phone. Choose Scanner, then enter this pairing code:</p>
+    <div class="code" id="pair-code">------</div>
+    <div id="paired-status" class="muted" style="margin-top:8px">Waiting for scanner...</div>
+  </section>
+  <section>
+    <h2>1. Choose a question</h2>
+    <p>Switching questions automatically changes the phone's scanning mode. Answers are kept separately for each question.</p>
+    <div class="row">
+      <button id="pick-math" class="card-button secondary">Math: 2 + 2 = ?</button>
+      <button id="pick-mcq" class="card-button secondary">Science: Which is the Red Planet?</button>
+    </div>
+    <p id="active-output-question" class="muted">Select a question above.</p>
+    <p id="teacher-key" class="small"></p>
+  </section>
+  <section>
+    <h2>2. Live results</h2>
+    <div id="stats" class="stats">No question selected.</div>
+    <p id="last-scan-output" class="small muted"></p>
+    <div class="scroll">
+      <table><thead><tr><th>Card ID</th><th>Read answer</th><th>Result</th><th>Teacher correction</th><th>Image</th></tr></thead>
+      <tbody id="results"><tr><td colspan="5" class="muted">No responses yet.</td></tr></tbody></table>
+    </div>
+    <button id="clear-results" class="secondary">Clear answers for this question</button>
+    <button id="show-overlay" class="secondary">View last scanned photo</button>
+    <div id="output-overlay" class="hidden"><h3>Detected cards (green outlines)</h3><img id="output-overlay-img" alt="Last scanned image with outlined cards"></div>
+  </section>
+  <section>
+    <button id="reset-output" class="danger">RESET ALL — log out both devices</button>
+    <button id="leave-output" class="secondary">Release output role</button>
+  </section>
+</div>
+
+<div id="scanner" class="hidden">
+  <section>
+    <div class="row"><h2 style="margin:0">Scanner device</h2><span class="tag">Phone camera</span></div>
+    <p id="scanner-question"><strong>Waiting for the teacher to choose a question...</strong></p>
+    <p id="scanner-instruction" class="muted"></p>
+  </section>
+  <section>
+    <h2>Scan the cards</h2>
+    <p>Arrange up to four cards on any table. Keep the entire orange border visible. Take one sharp photo from above.</p>
+    <label><strong>Take a photo / choose an image:</strong></label>
+    <input id="file" type="file" accept="image/*" capture="environment">
+    <div><button id="send-photo">Scan selected photo</button></div>
+    <details>
+      <summary>Or use the live camera (HTTPS required)</summary>
+      <button id="start-camera" class="secondary">Start live camera</button>
+      <button id="stop-camera" class="secondary">Stop camera</button>
+      <video id="video" autoplay playsinline muted class="hidden"></video>
+      <button id="scan-video" class="hidden">Capture &amp; scan</button>
+    </details>
+    <hr>
+    <button id="demo-scan" class="secondary">Synthetic test scan (no physical cards)</button>
+    <p class="small muted">This button sends a generated four-card photograph through the actual scanning engine. It tests software flow, <strong>not</strong> recognition accuracy on real handwriting.</p>
+    <p id="scan-status" class="status" aria-live="polite">No scans yet.</p>
+    <img id="scan-overlay" class="hidden" alt="Scanned photo with green card outlines">
+  </section>
+  <section>
+    <button id="leave-scanner" class="secondary">Release scanner role</button>
+  </section>
+</div>
+
+<dialog id="crop-dialog" style="max-width:95%;border:1px solid #999;">
+  <h3 id="crop-title">Student response</h3>
+  <img id="crop-img" alt="Cropped answer area" style="width:100%;max-width:750px">
+  <p class="small muted">Review the actual handwritten response and correct the reading on the results table if necessary.</p>
+  <button id="close-crop" class="secondary">Close</button>
+</dialog>
+
+<footer class="muted small" style="margin:20px 0">Prototype only. Use numbered test cards, not students' personal information. OCR results can be wrong; review uncertain answers.</footer>
+<script src="/static/app.js" defer></script>
+</body></html>
+
+
+========== tests/test_end_to_end.py ==========
+"""Run with: python -m pytest -q (no browser required)."""
+from __future__ import annotations
+import io
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import server
+from cards import render_card, pdf_bytes, W,H
+from vision import scan_image, synthetic_photo, jpeg_bytes, decode_photo
+
+
+def token(t):
+    return {'Authorization':'Bearer '+t}
+
+
+@pytest.fixture
+def client():
+    c=TestClient(server.app)
+    c.post('/api/reset',json={'pin':'042826'})
+    yield c
+    c.post('/api/reset',json={'pin':'042826'})
+
+
+def roles(c):
+    o=c.post('/api/claim',json={'role':'output'})
+    assert o.status_code==200,o.text
+    ot=o.json()['token']
+    s=c.get('/api/state',headers=token(ot)).json()
+    p=c.post('/api/claim',json={'role':'scanner','code':s['code']})
+    assert p.status_code==200,p.text
+    return ot,p.json()['token']
+
+
+def test_print_card_pdf_dimensions_and_count():
+    import fitz
+    raw=pdf_bytes(4)
+    pdf=fitz.open(stream=raw,filetype='pdf')
+    assert len(pdf)==2
+    # The card is 150x70mm as designed and appears within A4 margins.
+    for i in range(4):
+        img=render_card(i+1)
+        assert img.size==(1500,700)
+    assert raw.startswith(b'%PDF-')
+
+
+def test_distinct_roles_pairing_and_reset(client):
+    assert client.get('/health').json()['vision']=='aruco'
+    ot,st=roles(client)
+    assert client.post('/api/claim',json={'role':'output'}).status_code==409
+    assert client.post('/api/claim',json={'role':'scanner','code':'BAD123'}).status_code==409
+    assert client.post('/api/question',headers=token(st),json={'id':'math'}).status_code==403
+    assert client.post('/api/reset',json={'pin':'bad'}).status_code==403
+    assert client.post('/api/reset',headers=token(ot),json={}).status_code==200
+    assert client.get('/api/state',headers=token(st)).status_code==401
+    assert client.get('/api/state',headers=token(ot)).status_code==401
+    assert client.get('/api/availability').json()=={'output_busy':False,'scanner_busy':False}
+
+
+def test_scan_mcq_synthetic_real_engine_and_live_sync(client):
+    ot,st=roles(client)
+    assert client.post('/api/question',headers=token(ot),json={'id':'mcq'}).status_code==200
+    before=client.get('/api/state',headers=token(st)).json()
+    assert before['active']['type']=='mcq'
+    assert 'answer' not in before['active']
+    captured=client.post('/api/demo-scan',headers=token(st))
+    assert captured.status_code==200,captured.text
+    assert captured.json()['diagnostics']['cards_accepted']==4
+    output=client.get('/api/state',headers=token(ot)).json()
+    assert output['count']==4
+    assert {x['id']:x['answer'] for x in output['results']}=={1:'C',2:'A',3:'C',4:'B'}
+    assert output['summary']=={'correct':2,'incorrect':2,'review':0}
+    assert client.get('/api/overlay',headers=token(st)).headers['content-type']=='image/jpeg'
+    assert client.get('/api/crop/1',headers=token(ot)).headers['content-type']=='image/jpeg'
+    assert client.get('/api/crop/1',headers=token(st)).status_code==403
+    # Teacher manually overrides a mistaken OCR result and it updates immediately.
+    r=client.post('/api/correct',headers=token(ot),json={'id':2,'answer':'C'})
+    assert r.status_code==200
+    output=client.get('/api/state',headers=token(ot)).json()
+    assert output['summary']['correct']==3
+    assert output['results'][1]['source']=='teacher correction'
+    assert client.post('/api/clear-results',headers=token(ot)).status_code==200
+    assert client.get('/api/state',headers=token(ot)).json()['count']==0
+
+
+def test_phone_upload_math_and_question_switch(client):
+    ot,st=roles(client)
+    client.post('/api/question',headers=token(ot),json={'id':'math'})
+    frame=synthetic_photo('written')
+    raw=jpeg_bytes(frame,quality=90,max_width=2800)
+    r=client.post('/api/scan',headers=token(st),files={'photo':('camera.jpg',raw,'image/jpeg')})
+    assert r.status_code==200,r.text
+    assert r.json()['diagnostics']['cards_accepted']==4
+    out=client.get('/api/state',headers=token(ot)).json()
+    assert out['count']==4
+    assert any(row['answer']=='4' for row in out['results'])
+    assert all(row['grade'] in ['correct','incorrect','review'] for row in out['results'])
+    # Changing the question changes the scanner mode without reconnecting.
+    client.post('/api/question',headers=token(ot),json={'id':'mcq'})
+    assert client.get('/api/state',headers=token(st)).json()['active']['type']=='mcq'
+    assert client.get('/api/state',headers=token(ot)).json()['count']==0
+    client.post('/api/question',headers=token(ot),json={'id':'math'})
+    assert client.get('/api/state',headers=token(ot)).json()['count']==4
+
+
+def test_blank_mcq_does_not_become_false_positive():
+    arr=np.asarray(render_card(1))
+    frame=cv2.cvtColor(arr,cv2.COLOR_RGB2BGR)
+    found,_,diag=scan_image(frame,'mcq')
+    assert diag['cards_accepted']==1
+    assert found[0]['value'] is None,found[0]
+    assert found[0]['status']=='review'
+
+
+@pytest.mark.parametrize('variant',[0,1,2,3,4])
+def test_geometry_camera_variants(variant):
+    original=synthetic_photo('mcq')
+    if variant==0: image=original
+    if variant==1: image=cv2.rotate(original,cv2.ROTATE_90_CLOCKWISE)
+    if variant==2: image=cv2.rotate(original,cv2.ROTATE_180)
+    if variant==3: image=cv2.convertScaleAbs(original,alpha=.63,beta=8)
+    if variant==4:
+        ok,data=cv2.imencode('.jpg',original,[cv2.IMWRITE_JPEG_QUALITY,60]);assert ok
+        image=cv2.imdecode(data,cv2.IMREAD_COLOR)
+    cards,_,info=scan_image(image,'mcq')
+    assert info['cards_accepted']==4,(variant,info)
+    assert {x['id']:x['value'] for x in cards}=={1:'C',2:'A',3:'C',4:'B'},(variant,[(x['id'],x['value'],x.get('scores')) for x in cards])
+
+
+def test_invalid_photo_input(client):
+    ot,st=roles(client)
+    client.post('/api/question',headers=token(ot),json={'id':'mcq'})
+    bad=client.post('/api/scan',headers=token(st),files={'photo':('garbage.jpg',b'not-an-image','image/jpeg')})
+    assert bad.status_code==422
+    assert 'photo' in bad.json()['detail'].lower()
+    assert client.get('/api/state',headers=token(ot)).json()['count']==0
+
+
+========== train_digit_model.py ==========
+"""Offline-only training of the small secondary digit classifier; not run in deployment.
+Trains on scikit-learn 8x8 handwritten digits dataset (UCI Optical Recognition
+of Handwritten Digits). Inference uses cv2 only. Does not imply camera-photo accuracy.
+"""
+from pathlib import Path
+import cv2
+import numpy as np
+from sklearn.datasets import load_digits
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score
+
+ROOT=Path(__file__).resolve().parent
+data=load_digits()
+features=data.data.astype(np.float32)
+labels=data.target.astype(np.int32)
+Xtrain,Xtest,ytrain,ytest=train_test_split(features,labels,stratify=labels,random_state=42,test_size=.25)
+svm=cv2.ml.SVM_create()
+svm.setType(cv2.ml.SVM_C_SVC)
+svm.setKernel(cv2.ml.SVM_RBF)
+svm.setC(8)
+svm.setGamma(0.0005)
+svm.setTermCriteria((cv2.TERM_CRITERIA_MAX_ITER,10000,1e-6))
+svm.train(Xtrain,cv2.ml.ROW_SAMPLE,ytrain)
+_,predict=svm.predict(Xtest)
+print('Held-out *dataset* accuracy (not camera accuracy):',round(accuracy_score(ytest,predict.ravel()),4))
+out=ROOT/'assets'/'digits_svm.xml'
+svm.save(str(out))
+print('Model',out,round(out.stat().st_size/1024),'KB')
+
+
+========== vision.py ==========
+"""Four-card-ready ArUco image scanning. No network/model downloads are needed."""
+from __future__ import annotations
+import io
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+from cards import (W, H, BORDER, HEADER, DICT, MARKER_X, MARKER_Y,
+                   MARKER_SIZE, BUBBLES, BUBBLE_R, render_card)
+from ocr import read_numeric
+
+PARAM=cv2.aruco.DetectorParameters()
+PARAM.minMarkerPerimeterRate=0.008  # Small marker on high-resolution phone photos.
+PARAM.maxMarkerPerimeterRate=4.0
+PARAM.cornerRefinementMethod=cv2.aruco.CORNER_REFINE_SUBPIX
+PARAM.cornerRefinementWinSize=5
+PARAM.adaptiveThreshWinSizeMin=3
+PARAM.adaptiveThreshWinSizeMax=31
+PARAM.adaptiveThreshWinSizeStep=4
+DETECTOR=cv2.aruco.ArucoDetector(DICT,PARAM)
+
+
+class PhotoError(ValueError):
+    pass
+
+
+def decode_photo(raw: bytes) -> np.ndarray:
+    if not raw:
+        raise PhotoError('The uploaded image is empty.')
+    try:
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+        except ImportError:
+            pass
+        pil=Image.open(io.BytesIO(raw))
+        # JPEG draft can reduce decode size before a 48 MP phone image is
+        # materialised, important on free hosts with limited RAM.
+        if max(pil.size)>3600:
+            try:
+                pil.draft('RGB',(3600,3600))
+            except (ValueError, OSError):
+                pass
+        pil=ImageOps.exif_transpose(pil)
+        if pil.width*pil.height > 40_000_000:
+            # Avoid memory exhaustion from extremely large phone photos.
+            scale=math.sqrt(10_000_000/(pil.width*pil.height))
+            pil.thumbnail((int(pil.width*scale),int(pil.height*scale)))
+        pil=pil.convert('RGB')
+        arr=np.asarray(pil)
+        if max(pil.size)>3600 or pil.width*pil.height>10_000_000:
+            scale=min(3600/max(pil.size),math.sqrt(10_000_000/(pil.width*pil.height)))
+            arr=cv2.resize(arr,(max(1,round(pil.width*scale)),max(1,round(pil.height*scale))),
+                           interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(arr,cv2.COLOR_RGB2BGR)
+    except (ValueError,OSError,TypeError) as e:
+        raise PhotoError('Cannot read this photo. Please use JPEG, PNG or a supported HEIC photo.') from e
+
+
+def jpeg_bytes(img: np.ndarray, quality=83, max_width=1200) -> bytes:
+    h,w=img.shape[:2]
+    if w>max_width:
+        img=cv2.resize(img,(max_width,round(h*max_width/w)),interpolation=cv2.INTER_AREA)
+    ok,out=cv2.imencode('.jpg',img,[cv2.IMWRITE_JPEG_QUALITY,quality])
+    if not ok:
+        raise PhotoError('Could not encode scan preview.')
+    return out.tobytes()
+
+
+def _find_markers(gray: np.ndarray):
+    # First pass on original image retains details in small printed markers.
+    corners,ids,_ = DETECTOR.detectMarkers(gray)
+    if ids is not None:
+        return corners,ids
+    # Second pass can rescue markers in flat, poorly lit scenes.
+    enhanced=cv2.createCLAHE(clipLimit=2.0,tileGridSize=(8,8)).apply(gray)
+    return DETECTOR.detectMarkers(enhanced)[:2]
+
+
+def _bubble_scores(card: np.ndarray):
+    gray=cv2.cvtColor(card,cv2.COLOR_BGR2GRAY)
+    # The ArUco marker is only 13.2 mm wide, so its perspective transform
+    # can drift slightly at the far side of the 15 cm card. Independently
+    # locate each printed bubble before measuring its interior.
+    region=cv2.medianBlur(gray[37:195,650:1430],5)
+    circles=cv2.HoughCircles(region,cv2.HOUGH_GRADIENT,dp=1.2,
+        minDist=120,param1=105,param2=27,minRadius=34,maxRadius=77)
+    located={}
+    if circles is not None:
+        for cx,cy,rad in circles[0]:
+            x,y=float(cx+650),float(cy+37)
+            distances=[abs(x-bx)+abs(y-by)*0.5 for bx,by in BUBBLES]
+            idx=int(np.argmin(distances))
+            if distances[idx]<95 and (idx not in located or distances[idx]<located[idx][3]):
+                located[idx]=(round(x),round(y),round(rad),distances[idx])
+    if len(located)<4:
+        return None,0,[],"review","Could not confidently locate all four printed MCQ circles. Take a closer photo."
+    scores=[]
+    for i in range(4):
+        x,y,rad,_=located[i]
+        radius=max(10,round(rad*0.66))
+        roi=gray[y-radius:y+radius+1,x-radius:x+radius+1]
+        if roi.shape!=(2*radius+1,2*radius+1):
+            return None,0,[],"review","One MCQ bubble is clipped by the image."
+        yy,xx=np.ogrid[-radius:radius+1,-radius:radius+1]
+        interior=(xx*xx+yy*yy)<(radius-2)**2
+        px=roi[interior]
+        background=float(np.percentile(px,85))
+        cutoff=min(224.0,background-25.0)
+        scores.append(round(float(np.mean(px<cutoff)),4))
+    sorted_scores=sorted(scores,reverse=True)
+    top_idx=int(np.argmax(scores))
+    top,runner=sorted_scores[:2]
+    if top>=0.043 and top-runner>=0.027 and (runner<0.065 or top>=1.9*runner):
+        return 'ABCD'[top_idx],round(min(99,max(55,(top-runner)*280+55))),scores,'auto','Bubble mark detected.'
+    if top<0.043:
+        return None,0,scores,'review','No clearly filled bubble. Shade one white circle.'
+    return None,0,scores,'review','Marks are ambiguous or multiple circles appear selected.'
+
+
+def _orange_match(card: np.ndarray) -> float:
+    sample=card[30:170,215:675]
+    hsv=cv2.cvtColor(sample,cv2.COLOR_BGR2HSV)
+    # Broad tolerance accommodates lighting/cheap printers without treating white as orange.
+    good=(hsv[:,:,0]>=1)&(hsv[:,:,0]<=32)&(hsv[:,:,1]>=42)&(hsv[:,:,2]>=45)
+    return float(np.mean(good))
+
+
+def scan_image(img: np.ndarray, mode: str):
+    if mode not in ('mcq','written'):
+        raise ValueError('Unknown question type.')
+    gray=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY)
+    corners,ids=_find_markers(gray)
+    overlay=img.copy()
+    if ids is None:
+        return [],overlay,{'markers_found':0,'cards_accepted':0,'notes':[
+            'No valid EasyCheck marker detected. Ensure the four cards are printed from this app, in focus and fully visible.',
+            'Move the camera closer, improve lighting, or photograph fewer cards at once.']}
+    by_id={}
+    notes=[]
+    markers_found=len(ids)
+    for marker_pts, raw_id in zip(corners,ids.flatten()):
+        sid=int(raw_id)+1
+        pts=marker_pts.reshape(4,2).astype(np.float32)
+        marker_width=float(np.linalg.norm(pts[0]-pts[1]))
+        if marker_width<20:
+            notes.append(f'ID {sid}: marker too small in the photo ({marker_width:.0f} px). Move closer.')
+            continue
+        src=np.float32([[MARKER_X,MARKER_Y],
+                        [MARKER_X+MARKER_SIZE,MARKER_Y],
+                        [MARKER_X+MARKER_SIZE,MARKER_Y+MARKER_SIZE],
+                        [MARKER_X,MARKER_Y+MARKER_SIZE]])
+        hom=cv2.getPerspectiveTransform(src,pts)
+        projected=cv2.perspectiveTransform(np.float32([[[0,0],[W,0],[W,H],[0,H]]]),hom)[0]
+        if not np.isfinite(projected).all():
+            notes.append(f'ID {sid}: could not determine card corners.')
+            continue
+        area=abs(cv2.contourArea(projected.astype(np.float32)))
+        if area<3000:
+            notes.append(f'ID {sid}: card is too small for reliable analysis.')
+            continue
+        # Refuse cards where most of the image lies outside the photograph (clipped borders).
+        xx=projected[:,0];yy=projected[:,1]
+        out_left=(xx.min()<-img.shape[1]*0.02 or xx.max()>img.shape[1]*1.02 or
+                  yy.min()<-img.shape[0]*0.02 or yy.max()>img.shape[0]*1.02)
+        if out_left:
+            notes.append(f'ID {sid}: card edges are cut off. Keep all four edges in frame.')
+            continue
+        try:
+            inv=np.linalg.inv(hom)
+        except np.linalg.LinAlgError:
+            continue
+        card=cv2.warpPerspective(img,inv,(W,H),flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT,borderValue=(255,255,255))
+        orange=_orange_match(card)
+        if orange<0.18:
+            notes.append(f'ID {sid}: marker detected, but the orange EasyCheck header does not match. Use the generated card layout.')
+            continue
+        x,y=map(int,projected[0])
+        if mode=='mcq':
+            value,confidence,scores,status,note=_bubble_scores(card)
+            extra={'scores':scores}
+        else:
+            answer_img=card[HEADER+17:H-BORDER-15,BORDER+5:W-BORDER-5]
+            ocr=read_numeric(answer_img)
+            value,confidence,status,note=ocr['value'],ocr['confidence'],ocr['status'],ocr['note']
+            extra={'suggested':ocr['suggested'],'method':ocr['method']}
+        crop=card[HEADER+12:H-BORDER-9,BORDER+5:W-BORDER-5]
+        candidate={'id':sid,'value':value,'status':status,'confidence':confidence,'note':note,
+                   'orange_score':round(orange,2),'marker_pixels':round(marker_width),
+                   'crop_bytes':jpeg_bytes(crop,quality=89,max_width=1200),**extra}
+        # If the same marker is falsely detected twice, keep the sharper/larger instance.
+        if sid not in by_id or by_id[sid]['marker_pixels']<marker_width:
+            by_id[sid]=candidate
+        cv2.polylines(overlay,[projected.astype(np.int32)],True,(22,180,18),max(2,round(img.shape[1]/1400)))
+        label=f'ID {sid}: {value if value is not None else "REVIEW"}'
+        cv2.putText(overlay,label,(max(0,x),max(25,y-10)),cv2.FONT_HERSHEY_SIMPLEX,
+                    max(.65,img.shape[1]/3500),(20,150,20),max(2,round(img.shape[1]/1700)),cv2.LINE_AA)
+    cards=sorted(by_id.values(),key=lambda v:v['id'])
+    if not cards and not notes:
+        notes=['Markers were found, but none were recognised as complete EasyCheck cards.']
+    return cards,overlay,{'markers_found':markers_found,'cards_accepted':len(cards),'notes':notes}
+
+
+def synthetic_photo(mode: str) -> np.ndarray:
+    """Synthetic test image, passed through the same real detection and OCR code."""
+    if mode not in ('written','mcq'):
+        raise ValueError('Unknown mode')
+    out=np.full((1580,2600,3),(199,207,215),np.uint8)
+    choices=['C','A','C','B']
+    answers=['4','3','4','4']
+    positions=[(95,100),(1385,105),(105,855),(1390,850)]
+    for i in range(4):
+        card=render_card(i+1,choice=choices[i] if mode=='mcq' else None,
+                         written=answers[i] if mode=='written' else None)
+        rgb=np.array(card)
+        bgr=cv2.cvtColor(rgb,cv2.COLOR_RGB2BGR)
+        w=1120;h=520
+        xpos,ypos=positions[i]
+        # Small reproducible trapezoid distortions, but no cards overlap.
+        dst=np.float32([[xpos+12,ypos+6],[xpos+w-15,ypos+10],
+                        [xpos+w+0,ypos+h-12],[xpos+0,ypos+h+4]])
+        hom=cv2.getPerspectiveTransform(np.float32([[0,0],[W,0],[W,H],[0,H]]),dst)
+        warped=cv2.warpPerspective(bgr,hom,(out.shape[1],out.shape[0]),borderValue=(0,0,0))
+        mask=cv2.warpPerspective(np.full((H,W),255,np.uint8),hom,
+                                 (out.shape[1],out.shape[0]))
+        out[mask>30]=warped[mask>30]
+    return out

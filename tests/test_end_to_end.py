@@ -13,6 +13,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import server
 from cards import render_card, pdf_bytes, W,H
 from vision import scan_image, synthetic_photo, jpeg_bytes, decode_photo
+from ocr import read_numeric
 
 
 def token(t):
@@ -98,7 +99,14 @@ def test_phone_upload_math_and_question_switch(client):
     assert r.json()['diagnostics']['cards_accepted']==4
     out=client.get('/api/state',headers=token(ot)).json()
     assert out['count']==4
-    assert any(row['answer']=='4' for row in out['results'])
+    expected = {1:'4', 2:'3', 3:'4', 4:'4'}
+    assert {row['id']: (row['answer'] if row['answer'] is not None else row.get('suggested'))
+            for row in out['results']} == expected
+    for row in out['results']:
+        if row['answer'] is None:
+            assert row['status'] == 'review'
+        else:
+            assert row['answer'] == expected[row['id']] and row['status'] == 'auto'
     assert all(row['grade'] in ['correct','incorrect','review'] for row in out['results'])
     # Changing the question changes the scanner mode without reconnecting.
     client.post('/api/question',headers=token(ot),json={'id':'mcq'})
@@ -139,3 +147,38 @@ def test_invalid_photo_input(client):
     assert bad.status_code==422
     assert 'photo' in bad.json()['detail'].lower()
     assert client.get('/api/state',headers=token(ot)).json()['count']==0
+
+
+def test_low_confidence_ocr_is_never_auto_graded(monkeypatch):
+    import ocr
+    monkeypatch.setattr(ocr, '_ink_roi', lambda image: (np.full((80, 80), 255, np.uint8), 0.01))
+    monkeypatch.setattr(ocr, '_tesseract_candidates', lambda crop, psm=10, threshold=False: [('3', 32.0)])
+    monkeypatch.setattr(ocr, '_svm_digit', lambda crop: None)
+    result = ocr.read_numeric(np.full((100, 100), 255, np.uint8))
+    assert result['value'] is None
+    assert result['suggested'] == '3'
+    assert result['status'] == 'review'
+
+
+@pytest.mark.parametrize('variant', ['wide-card', 'grayscale-print'])
+def test_card_outline_accepts_ratio_and_faded_colour_variants(variant):
+    image = synthetic_photo('mcq')
+    if variant == 'wide-card':
+        image = cv2.resize(image, (round(image.shape[1] * 1.25), image.shape[0]),
+                           interpolation=cv2.INTER_LINEAR)
+    else:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        image = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    cards, _, diagnostics = scan_image(image, 'mcq')
+    assert diagnostics['cards_accepted'] == 4, diagnostics
+    assert {card['id']: card['value'] for card in cards} == {1:'C', 2:'A', 3:'C', 4:'B'}
+
+
+def test_numeric_ocr_keeps_faint_pen_strokes():
+    answer = np.full((448, 1450), 255, dtype=np.uint8)
+    # A low-contrast, pen-like 4 rather than the bold generated test font.
+    cv2.line(answer, (700, 120), (760, 40), (155, 155, 155), 5, cv2.LINE_AA)
+    cv2.line(answer, (760, 40), (760, 160), (155, 155, 155), 5, cv2.LINE_AA)
+    cv2.line(answer, (700, 115), (800, 115), (155, 155, 155), 5, cv2.LINE_AA)
+    result = read_numeric(answer)
+    assert result['suggested'] == '4', result

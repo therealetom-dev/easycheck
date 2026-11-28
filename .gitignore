@@ -5,3 +5,18 @@ __pycache__/
 *.zip
 synthetic-*.jpg
 rectified.jpg
+
+# EasyCheck / local environment
+venv/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.idea/
+.vscode/
+tmp/
+temp/
+backups/
+*.tar.gz

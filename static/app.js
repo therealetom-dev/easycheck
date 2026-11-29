@@ -107,7 +107,9 @@ function paintOutput(s) {
          ${'ABCD'.split('').map(x=>`<option value="${x}" ${a.answer===x?'selected':''}>${x}</option>`).join('')}
        </select>` :
       `<input data-id="${a.id}" type="text" inputmode="numeric" maxlength="3" size="3" value="${escapeHTML(a.answer??'')}" aria-label="Correct answer for student ${a.id}">`;
-    return `<tr><td>${a.id}</td><td>${escapeHTML(shown)}<br><span class="small muted">${escapeHTML(a.source)}</span></td>
+    const evidence = a.evidence_summary ? `<br><span class="small muted">${escapeHTML(a.evidence_summary)}</span>` : '';
+    const method = a.method ? ` · ${escapeHTML(a.method)}` : '';
+    return `<tr><td>${a.id}</td><td>${escapeHTML(shown)}<br><span class="small muted">${escapeHTML(a.source)}${method}</span>${evidence}</td>
       <td class="${gradeClass}"><strong>${escapeHTML(a.grade)}</strong><br><span class="small">${escapeHTML(a.note)}</span></td>
       <td>${editor}<button class="secondary" data-save="${a.id}">Save</button></td>
       <td><button class="secondary" data-crop="${a.id}">View crop</button></td></tr>`;
@@ -144,6 +146,8 @@ async function getImage(url,img) {
   img.src=obj;img.dataset.objectUrl=obj;
   img.classList.remove('hidden');
   if(old) URL.revokeObjectURL(old);
+  return {width:Number(r.headers.get('X-Image-Width')||0),
+          height:Number(r.headers.get('X-Image-Height')||0)};
 }
 
 async function preparePhoto(file) {
@@ -185,11 +189,16 @@ async function sendScan(useSynthetic=false,blob=null) {
     const lines=[`Scan finished: ${d.cards_accepted} card(s) recognised, ${d.markers_found} markers detected.`];
     if(data.cards.length) lines.push('IDs: '+data.cards.map(a=>`${a.id}: ${a.answer??(a.suggested?'review ('+a.suggested+'?)':'review')}`).join(' · '));
     if(d.notes.length) lines.push(...d.notes);
-    if(d.cards_accepted===0) lines.push('Try a closer, sharper photo. The ArUco code and the entire card must be visible.');
+    if(d.cards_accepted===0) lines.push('Keep the ID marker and the response area visible; move closer if details are too small.');
+    const timing=d.timings_ms?.server_total;
+    if(Number.isFinite(timing)) lines.push(`Server processing: ${timing.toFixed(0)} ms`);
     status.textContent=lines.join('\n');
     status.className=d.cards_accepted?'ok status':'error status';
-    await getImage('/api/overlay',$('scan-overlay'));
-    await poll();
+    // Preview retrieval is independent of the scan result; never delay the UI for it.
+    getImage('/api/overlay',$('scan-overlay')).catch(()=>{});
+    // The scan result is already in this response. Refresh state in the
+    // background so a slow state request cannot delay re-enabling the camera.
+    poll().catch(()=>{});
   } catch(e) { status.textContent=e.message;status.className='error status'; }
   finally { busy=false; $('send-photo').disabled=!currentQuestion; $('demo-scan').disabled=!currentQuestion; $('scan-video').disabled=!currentQuestion; }
 }
@@ -235,8 +244,11 @@ async function correct(id) {
 
 async function viewCrop(id) {
   try {
-    await getImage(`/api/crop/${id}`,$('crop-img'));
-    $('crop-title').textContent='Card '+id+' — written answer image';
+    const dimensions=await getImage(`/api/crop/${id}`,$('crop-img'));
+    const mode=currentState?.active?.type;
+    const label=mode==='mcq'?'selected-answer bubbles':'written-answer field';
+    const size=dimensions?.width&&dimensions?.height?` (${dimensions.width} × ${dimensions.height} px, photo-scale crop)`:'';
+    $('crop-title').textContent='Card '+id+' — '+label+size;
     $('crop-dialog').showModal();
   } catch(e) { msg(e.message,true); }
 }
@@ -278,10 +290,20 @@ $('results').addEventListener('click',e=>{
 $('close-crop').onclick=()=>$('crop-dialog').close();
 $('pair-input').addEventListener('keydown',e=>{if(e.key==='Enter')claim('scanner')});
 
+function schedulePolling() {
+  // EASYCHECK_RESPONSIVE_POLLING_V4: keep output updates prompt without hammering the server.
+  const delay=!credential?2500:(role==='output'?400:800);
+  setTimeout(async()=>{
+    if(credential) await poll();
+    else await refreshAvailability();
+    schedulePolling();
+  },delay);
+}
+
 async function init() {
   showPage();
-  if(credential)await poll();
+  if(credential) await poll();
   else await refreshAvailability();
-  setInterval(()=>{ if(credential)poll(); else refreshAvailability(); }, 1600);
+  schedulePolling();
 }
 init();

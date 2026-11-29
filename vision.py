@@ -1,7 +1,10 @@
 """Four-card-ready ArUco image scanning. No network/model downloads are needed."""
 from __future__ import annotations
+
+# EASYCHECK_NATIVE_PHOTOCROP_V4
 import io
 import math
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,7 +14,7 @@ from PIL import Image, ImageOps
 
 from cards import (W, H, BORDER, HEADER, DICT, MARKER_X, MARKER_Y,
                    MARKER_SIZE, BUBBLES, BUBBLE_R, render_card)
-from ocr import read_numeric
+from ocr import read_numeric_batch
 
 PARAM=cv2.aruco.DetectorParameters()
 PARAM.minMarkerPerimeterRate=0.008  # Small marker on high-resolution phone photos.
@@ -63,7 +66,7 @@ def decode_photo(raw: bytes) -> np.ndarray:
 
 def jpeg_bytes(img: np.ndarray, quality=83, max_width=1200) -> bytes:
     h,w=img.shape[:2]
-    if w>max_width:
+    if max_width is not None and w>max_width:
         img=cv2.resize(img,(max_width,round(h*max_width/w)),interpolation=cv2.INTER_AREA)
     ok,out=cv2.imencode('.jpg',img,[cv2.IMWRITE_JPEG_QUALITY,quality])
     if not ok:
@@ -72,30 +75,29 @@ def jpeg_bytes(img: np.ndarray, quality=83, max_width=1200) -> bytes:
 
 
 def _find_markers(gray: np.ndarray):
-    # Preserve the original pixels for normal marker detections.
+    """Detect markers on the original image, merging a CLAHE rescue pass."""
     corners, ids, _ = DETECTOR.detectMarkers(gray)
-    if ids is not None and len(ids) >= 4:
+    if ids is not None and len({int(v) for v in ids.flatten()}) >= 4:
         return corners, ids
 
-    # If fewer than four cards were decoded, try a contrast-normalized pass
-    # and merge newly found IDs instead of discarding the first pass.
+    # A partially successful first pass can still miss cards under shadows.
+    # Search a normalized copy only when fewer than the four demo cards appear.
     enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     extra_corners, extra_ids, _ = DETECTOR.detectMarkers(enhanced)
     if extra_ids is None:
         return corners, ids
-    if ids is None:
-        return extra_corners, extra_ids
-
-    merged = {int(marker_id): (corner, float(cv2.arcLength(corner, True)))
-              for corner, marker_id in zip(corners, ids.flatten())}
+    merged = {}
+    for corner, marker_id in zip(corners or [], (ids.flatten() if ids is not None else [])):
+        marker_id = int(marker_id)
+        merged[marker_id] = (corner, float(cv2.arcLength(corner, True)))
     for corner, marker_id in zip(extra_corners, extra_ids.flatten()):
         marker_id = int(marker_id)
         perimeter = float(cv2.arcLength(corner, True))
         if marker_id not in merged or perimeter > merged[marker_id][1]:
             merged[marker_id] = (corner, perimeter)
-    combined_ids = np.asarray(sorted(merged), dtype=np.int32).reshape(-1, 1)
-    combined_corners = [merged[int(marker_id)][0] for marker_id in combined_ids.flatten()]
-    return combined_corners, combined_ids
+    ordered_ids = sorted(merged)
+    return ([merged[i][0] for i in ordered_ids],
+            np.asarray(ordered_ids, dtype=np.int32).reshape(-1, 1))
 
 def _bubble_scores(card: np.ndarray):
     gray=cv2.cvtColor(card,cv2.COLOR_BGR2GRAY)
@@ -146,194 +148,187 @@ def _orange_match(card: np.ndarray) -> float:
     return float(np.mean(good))
 
 
-def _orange_card_contours(img: np.ndarray):
-    """Find orange card outlines without assuming a photographed aspect ratio."""
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([0, 30, 30], np.uint8),
-                       np.array([38, 255, 255], np.uint8))
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    found = []
-    minimum_area = max(900.0, img.shape[0] * img.shape[1] * 0.00025)
-    for contour in contours:
-        area = cv2.contourArea(contour)
-        if area < minimum_area:
-            continue
-        perimeter = cv2.arcLength(contour, True)
-        if perimeter <= 0:
-            continue
-        quad = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
-        if len(quad) != 4:
-            quad = cv2.approxPolyDP(contour, 0.035 * perimeter, True)
-        if len(quad) == 4 and cv2.isContourConvex(quad):
-            found.append((contour, quad.reshape(4, 2).astype(np.float32), float(area)))
-    return found
 
 
-def _order_card_quad(points: np.ndarray, marker_pts: np.ndarray) -> np.ndarray:
-    """Order card corners using the decoded marker's local x/y directions."""
-    p = np.asarray(points, np.float32).reshape(4, 2)
-    m = np.asarray(marker_pts, np.float32).reshape(4, 2)
-    ux = m[1] - m[0]
-    uy = m[3] - m[0]
-    nx = max(float(np.linalg.norm(ux)), 1e-6)
-    ny = max(float(np.linalg.norm(uy)), 1e-6)
-    xp = (p - m[0]) @ (ux / nx)
-    yp = (p - m[0]) @ (uy / ny)
-    xr = max(float(np.ptp(xp)), 1e-6)
-    yr = max(float(np.ptp(yp)), 1e-6)
-    xn = (xp - float(xp.min())) / xr
-    yn = (yp - float(yp.min())) / yr
-    scores = np.column_stack((xn + yn, xn - yn))
-    indexes = {
-        'tl': int(np.argmin(scores[:, 0])),
-        'br': int(np.argmax(scores[:, 0])),
-        'tr': int(np.argmax(scores[:, 1])),
-        'bl': int(np.argmin(scores[:, 1])),
-    }
-    if len(set(indexes.values())) != 4:
-        # Defensive fallback for extreme perspective.
-        center = p.mean(axis=0)
-        angles = np.arctan2(p[:, 1] - center[1], p[:, 0] - center[0])
-        ordered = p[np.argsort(angles)]
-        target = m[0] - ux * 0.35 - uy * 0.35
-        first = int(np.argmin(np.linalg.norm(ordered - target, axis=1)))
-        ordered = np.roll(ordered, -first, axis=0)
-        if np.dot(ordered[1] - ordered[0], ux) < np.dot(ordered[-1] - ordered[0], ux):
-            ordered = ordered[[0, 3, 2, 1]]
-        return ordered.astype(np.float32)
-    return p[[indexes['tl'], indexes['tr'], indexes['br'], indexes['bl']]].astype(np.float32)
 
 
 def scan_image(img: np.ndarray, mode: str):
+    """Scan EasyCheck cards using the marker-anchored layout homography.
+
+    Written-answer fields are perspective-cropped directly from the source photo
+    at natural resolution. The app does not impose a photographed-card ratio.
+    """
+    started = time.perf_counter()
     if mode not in ('mcq', 'written'):
         raise ValueError('Unknown question type.')
     if img is None or img.ndim != 3 or img.shape[2] != 3 or img.size == 0:
         raise PhotoError('Image is empty or has an unsupported pixel format.')
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    marker_started = time.perf_counter()
     corners, ids = _find_markers(gray)
+    marker_ms = (time.perf_counter() - marker_started) * 1000.0
     overlay = img.copy()
     if ids is None or len(ids) == 0:
-        return [], overlay, {'markers_found': 0, 'cards_accepted': 0, 'notes': [
-            'No readable EasyCheck marker was found. Move closer, hold the camera steady, and keep the marker visible.'
-        ]}
+        return [], overlay, {'markers_found': 0, 'cards_accepted': 0,
+                             'notes': ['No readable EasyCheck marker was found. Move closer, hold the camera steady, and keep the marker visible.'],
+                             'timings_ms': {'marker_detection': round(marker_ms, 1),
+                                            'total': round((time.perf_counter()-started)*1000, 1)}}
 
-    orange_contours = _orange_card_contours(img)
-    by_id = {}
-    notes = []
-    markers_found = len(ids)
-    dst = np.float32([[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]])
+    # Canonical marker corners -> photographed marker corners. This uses the
+    # card's known printed layout and naturally handles arbitrary camera angle,
+    # rotation and apparent width/height ratio without a ratio rejection gate.
+    marker_template = np.float32([
+        [MARKER_X, MARKER_Y],
+        [MARKER_X + MARKER_SIZE, MARKER_Y],
+        [MARKER_X + MARKER_SIZE, MARKER_Y + MARKER_SIZE],
+        [MARKER_X, MARKER_Y + MARKER_SIZE],
+    ])
+    card_template = np.float32([[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]])
     frame_quad = np.float32([[0, 0], [img.shape[1] - 1, 0],
                              [img.shape[1] - 1, img.shape[0] - 1],
                              [0, img.shape[0] - 1]])
-    marker_centers = [tuple(map(float, item.reshape(4, 2).mean(axis=0))) for item in corners]
 
-    for marker_index, (marker_pts, raw_id) in enumerate(zip(corners, ids.flatten())):
+    if mode == 'written':
+        target_rect = (BORDER + 5, HEADER + 17, W - BORDER - 5, H - BORDER - 15)
+    else:
+        # A full canonical card is needed by the calibrated four-bubble reader.
+        target_rect = (0, 0, W - 1, H - 1)
+
+    prepared = []
+    notes = []
+    crop_encode_ms = 0.0
+    geometry_started = time.perf_counter()
+    marker_records = []
+    # Deduplicate repeated decodes by printed ID before doing any warping/OCR.
+    for marker_pts, raw_id in zip(corners, ids.flatten()):
         sid = int(raw_id) + 1
         pts = marker_pts.reshape(4, 2).astype(np.float32)
-        marker_width = float(np.linalg.norm(pts[0] - pts[1]))
-        # A marker was already decoded; don't discard it merely because it is
-        # smaller than the old arbitrary 20-pixel cutoff.
-        if marker_width < 14:
-            notes.append(f'ID {sid}: marker is too small or blurred to locate the card reliably ({marker_width:.0f} px).')
+        top_len = float(np.linalg.norm(pts[1] - pts[0]))
+        left_len = float(np.linalg.norm(pts[3] - pts[0]))
+        marker_pixels = math.sqrt(max(0.0, top_len * left_len))
+        if marker_pixels < 12:
+            notes.append(f'ID {sid}: marker is too small or blurred for reliable card geometry ({marker_pixels:.0f} px).')
+            continue
+        record = (sid, pts, marker_pixels)
+        old = next((i for i, item in enumerate(marker_records) if item[0] == sid), None)
+        if old is None:
+            marker_records.append(record)
+        elif marker_pixels > marker_records[old][2]:
+            marker_records[old] = record
+
+    for sid, pts, marker_pixels in marker_records:
+        try:
+            card_to_photo = cv2.getPerspectiveTransform(marker_template, pts)
+            if not np.isfinite(card_to_photo).all() or abs(float(np.linalg.det(card_to_photo))) < 1e-12:
+                notes.append(f'ID {sid}: marker geometry was unstable; move closer and keep the card flat.')
+                continue
+            full_card = cv2.perspectiveTransform(card_template.reshape(1, 4, 2), card_to_photo)[0]
+            if not np.isfinite(full_card).all() or not cv2.isContourConvex(full_card.astype(np.float32)):
+                notes.append(f'ID {sid}: could not project the card boundary reliably.')
+                continue
+        except cv2.error:
+            notes.append(f'ID {sid}: marker perspective correction failed.')
             continue
 
-        marker_center = marker_centers[marker_index]
-        matching = []
-        for contour, quad, area in orange_contours:
-            if cv2.pointPolygonTest(contour, marker_center, False) < 0:
+        x, y = int(round(full_card[0, 0])), int(round(full_card[0, 1]))
+        if mode == 'written':
+            crop, answer_quad, visible = _rectified_region(img, card_to_photo, target_rect, frame_quad)
+            if crop is None:
+                notes.append(f'ID {sid}: the written-answer area is partly outside the photo ({visible:.0%} visible). Keep the answer box in frame.')
                 continue
-            # Never use one orange region to represent two touching cards or
-            # an orange background that happens to enclose several markers.
-            contained_markers = sum(
-                cv2.pointPolygonTest(contour, center, False) >= 0
-                for center in marker_centers
-            )
-            if contained_markers == 1:
-                matching.append((area, quad))
-        used_outline = bool(matching)
-
-        if matching:
-            # The outline gives the true photographed card boundary. This
-            # handles rotation, perspective, clipping and non-standard ratios.
-            _, raw_quad = min(matching, key=lambda item: item[0])
-            projected = _order_card_quad(raw_quad, pts)
-            transform = cv2.getPerspectiveTransform(projected, dst)
-            if not np.isfinite(transform).all() or abs(float(np.linalg.det(transform))) < 1e-12:
-                notes.append(f'ID {sid}: card outline geometry was unstable; marker geometry will be used instead.')
-                used_outline = False
-
-        if not used_outline:
-            src = np.float32([[MARKER_X, MARKER_Y],
-                              [MARKER_X + MARKER_SIZE, MARKER_Y],
-                              [MARKER_X + MARKER_SIZE, MARKER_Y + MARKER_SIZE],
-                              [MARKER_X, MARKER_Y + MARKER_SIZE]])
-            marker_transform = cv2.getPerspectiveTransform(src, pts)
-            projected = cv2.perspectiveTransform(
-                np.float32([[[0, 0], [W - 1, 0], [W - 1, H - 1], [0, H - 1]]]),
-                marker_transform)[0]
-            if not np.isfinite(projected).all() or not cv2.isContourConvex(projected.astype(np.float32)):
-                notes.append(f'ID {sid}: could not estimate the card boundary from its marker.')
-                continue
-            area = abs(cv2.contourArea(projected.astype(np.float32)))
-            if area < 3000:
-                notes.append(f'ID {sid}: card is too small in this photo. Move closer.')
-                continue
+            prepared.append({'id': sid, 'crop': crop, 'answer_quad': answer_quad,
+                             'marker_pixels': marker_pixels, 'full_card': full_card,
+                             'label_xy': (x, y)})
+        else:
             try:
-                visible_area, _ = cv2.intersectConvexConvex(projected.astype(np.float32), frame_quad)
-            except cv2.error:
-                notes.append(f'ID {sid}: card boundary could not be clipped safely.')
-                continue
-            visible_fraction = float(visible_area) / max(area, 1.0)
-            if visible_fraction < 0.45:
-                notes.append(f'ID {sid}: too little of the card is visible. Keep most of the card in frame.')
-                continue
-            try:
-                inverse = np.linalg.inv(marker_transform)
+                photo_to_card = np.linalg.inv(card_to_photo)
             except np.linalg.LinAlgError:
                 notes.append(f'ID {sid}: marker perspective correction failed.')
                 continue
-            card = cv2.warpPerspective(img, inverse, (W, H), flags=cv2.INTER_LINEAR,
-                                       borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
-        else:
-            card = cv2.warpPerspective(img, transform, (W, H), flags=cv2.INTER_LINEAR,
-                                       borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
-
-        orange = _orange_match(card)
-        # Orange is now a diagnostic cue, not a hard gate. Faded printing,
-        # lighting and white balance must not invalidate a decoded card.
-        if orange < 0.08:
-            notes.append(f'ID {sid}: header colour is faint; scanning continued using the decoded marker.')
-
-        x, y = map(int, projected[0])
-        if mode == 'mcq':
+            card = cv2.warpPerspective(img, photo_to_card, (W, H),
+                                       flags=cv2.INTER_LINEAR,
+                                       borderMode=cv2.BORDER_CONSTANT,
+                                       borderValue=(255, 255, 255))
             value, confidence, scores, status, note = _bubble_scores(card)
-            extra = {'scores': scores}
-        else:
-            answer_img = card[HEADER + 17:H - BORDER - 15, BORDER + 5:W - BORDER - 5]
-            ocr = read_numeric(answer_img)
-            value, confidence, status, note = ocr['value'], ocr['confidence'], ocr['status'], ocr['note']
-            extra = {'suggested': ocr['suggested'], 'method': ocr['method']}
-        crop = card[HEADER + 12:H - BORDER - 9, BORDER + 5:W - BORDER - 5]
-        candidate = {'id': sid, 'value': value, 'status': status, 'confidence': confidence,
-                     'note': note, 'orange_score': round(orange, 2),
-                     'marker_pixels': round(marker_width),
-                     'crop_bytes': jpeg_bytes(crop, quality=89, max_width=1200), **extra}
-        if sid not in by_id or by_id[sid]['marker_pixels'] < marker_width:
-            by_id[sid] = candidate
-        cv2.polylines(overlay, [projected.astype(np.int32)], True, (22, 180, 18),
+            # Store the bubble strip as a direct natural-resolution crop too;
+            # the canonical full-card warp is used only for bubble measurement.
+            crop, _, crop_visible = _rectified_region(
+                img, card_to_photo, (700, 0, 1375, 200), frame_quad
+            )
+            if crop is None:
+                crop = card[0:200, 700:1375].copy()
+            try:
+                crop_encode_started = time.perf_counter()
+                crop_bytes = jpeg_bytes(crop, quality=90, max_width=None)
+                crop_encode_ms += (time.perf_counter() - crop_encode_started) * 1000.0
+            except PhotoError:
+                notes.append(f'ID {sid}: could not encode the answer crop.')
+                continue
+            prepared.append({'id': sid, 'value': value, 'status': status,
+                             'confidence': confidence, 'note': note, 'scores': scores,
+                             'crop_bytes': crop_bytes, 'crop_width': crop.shape[1],
+                             'crop_height': crop.shape[0], 'marker_pixels': marker_pixels,
+                             'full_card': full_card, 'label_xy': (x, y)})
+        cv2.polylines(overlay, [full_card.astype(np.int32)], True, (22, 180, 18),
                       max(2, round(img.shape[1] / 1400)))
-        label = f'ID {sid}: {value if value is not None else "REVIEW"}'
-        cv2.putText(overlay, label, (max(0, x), max(25, y - 10)), cv2.FONT_HERSHEY_SIMPLEX,
-                    max(.65, img.shape[1] / 3500), (20, 150, 20),
-                    max(2, round(img.shape[1] / 1700)), cv2.LINE_AA)
 
-    cards = sorted(by_id.values(), key=lambda value: value['id'])
+    geometry_ms = (time.perf_counter() - geometry_started) * 1000.0
+    ocr_ms = 0.0
+    encode_ms = 0.0
+    if mode == 'written' and prepared:
+        ocr_started = time.perf_counter()
+        answers = read_numeric_batch([(item['id'], item['crop']) for item in prepared], max_workers=2)
+        ocr_ms = (time.perf_counter() - ocr_started) * 1000.0
+        encode_started = time.perf_counter()
+        if len(answers) != len(prepared):
+            raise PhotoError('OCR batch returned an incomplete result set.')
+        for item, result in zip(prepared, answers):
+            evidence = result.get('evidence', {})
+            if evidence.get('card_id') != item['id']:
+                raise PhotoError(
+                    f'OCR provenance mismatch for card {item["id"]}; result was not attached.'
+                )
+            item.update({'value': result['value'], 'suggested': result['suggested'],
+                         'status': result['status'], 'confidence': result['confidence'],
+                         'note': result['note'], 'method': result['method'],
+                         'evidence': evidence,
+                         'evidence_summary': result.get('evidence_summary', '')})
+            # This is an actual answer-field crop from the photographed card.
+            # Keep its natural rectified pixel dimensions; only the browser's
+            # display layout scales it to fit the screen.
+            item['crop_bytes'] = jpeg_bytes(item['crop'], quality=91, max_width=None)
+            item['crop_width'] = int(item['crop'].shape[1])
+            item['crop_height'] = int(item['crop'].shape[0])
+            item.pop('crop', None)
+        crop_encode_ms += (time.perf_counter() - encode_started) * 1000.0
+
+    for item in prepared:
+        sid = item['id']
+        x, y = item['label_xy']
+        label = f"ID {sid}: {item['value'] if item['value'] is not None else 'REVIEW'}"
+        cv2.putText(overlay, label, (max(0, x), max(25, y - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX, max(.65, img.shape[1] / 3500),
+                    (20, 150, 20), max(2, round(img.shape[1] / 1700)), cv2.LINE_AA)
+
+    cards = []
+    for item in prepared:
+        item.pop('full_card', None)
+        item.pop('label_xy', None)
+        item.pop('answer_quad', None)
+        item.pop('marker_pixels', None)
+        cards.append(item)
+    cards.sort(key=lambda value: value['id'])
     if not cards and not notes:
-        notes = ['Markers were decoded, but no usable card outlines were found.']
-    return cards, overlay, {'markers_found': markers_found, 'cards_accepted': len(cards), 'notes': notes}
+        notes = ['Markers were decoded, but no complete answer region could be extracted.']
+    total_ms = (time.perf_counter() - started) * 1000.0
+    return cards, overlay, {
+        'markers_found': len(ids), 'cards_accepted': len(cards), 'notes': notes,
+        'timings_ms': {'marker_detection': round(marker_ms, 1),
+                       'card_geometry_and_crop': round(geometry_ms, 1),
+                       'ocr': round(ocr_ms, 1), 'crop_encoding': round(crop_encode_ms, 1),
+                       'total': round(total_ms, 1)},
+    }
 
 def synthetic_photo(mode: str) -> np.ndarray:
     """Synthetic test image, passed through the same real detection and OCR code."""
@@ -359,3 +354,45 @@ def synthetic_photo(mode: str) -> np.ndarray:
                                  (out.shape[1],out.shape[0]))
         out[mask>30]=warped[mask>30]
     return out
+
+def _rectified_region(img: np.ndarray, card_to_photo: np.ndarray,
+                      rect: tuple[int, int, int, int], frame_quad: np.ndarray):
+    """Perspective-crop a template region at its natural photographed resolution.
+
+    The returned pixels are only the requested region; unlike the legacy code,
+    this does not first resize every card to the fixed 1500x700 reference raster.
+    """
+    x1, y1, x2, y2 = rect
+    source = np.float32([[x1, y1], [x2, y1], [x2, y2], [x1, y2]])
+    projected = cv2.perspectiveTransform(source.reshape(1, 4, 2), card_to_photo)[0]
+    if not np.isfinite(projected).all() or not cv2.isContourConvex(projected.astype(np.float32)):
+        return None, projected, 0.0
+    area = abs(float(cv2.contourArea(projected.astype(np.float32))))
+    if area < 100:
+        return None, projected, 0.0
+    try:
+        visible_area, _ = cv2.intersectConvexConvex(projected.astype(np.float32), frame_quad)
+    except cv2.error:
+        return None, projected, 0.0
+    visible_fraction = float(visible_area) / max(area, 1.0)
+    if visible_fraction < 0.985:
+        return None, projected, visible_fraction
+
+    template_w = float(x2 - x1)
+    template_h = float(y2 - y1)
+    scale = math.sqrt(area / max(1.0, template_w * template_h))
+    out_w = max(1, int(round(template_w * scale)))
+    out_h = max(1, int(round(template_h * scale)))
+    # Bound memory for extreme close-ups, without ever upscaling a small card.
+    cap = min(3600.0 / out_w, 1800.0 / out_h, 1.0)
+    if cap < 1.0:
+        out_w = max(1, int(round(out_w * cap)))
+        out_h = max(1, int(round(out_h * cap)))
+    destination = np.float32([[0, 0], [out_w - 1, 0],
+                              [out_w - 1, out_h - 1], [0, out_h - 1]])
+    photo_to_region = cv2.getPerspectiveTransform(projected.astype(np.float32), destination)
+    region = cv2.warpPerspective(img, photo_to_region, (out_w, out_h),
+                                 flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT,
+                                 borderValue=(255, 255, 255))
+    return region, projected, visible_fraction

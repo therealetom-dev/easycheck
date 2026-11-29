@@ -39,7 +39,7 @@ def roles(c):
 
 
 def test_print_card_pdf_dimensions_and_count():
-    import fitz
+    fitz = pytest.importorskip('fitz')
     raw=pdf_bytes(4)
     pdf=fitz.open(stream=raw,filetype='pdf')
     assert len(pdf)==2
@@ -182,3 +182,198 @@ def test_numeric_ocr_keeps_faint_pen_strokes():
     cv2.line(answer, (700, 115), (800, 115), (155, 155, 155), 5, cv2.LINE_AA)
     result = read_numeric(answer)
     assert result['suggested'] == '4', result
+
+
+def test_written_answer_preview_is_a_native_resolution_crop():
+    from PIL import Image
+    import numpy as np
+    # A single full-size card should produce precisely the answer-field crop,
+    # not a resized thumbnail or the entire card.
+    rgb = np.asarray(render_card(2, written='3'))
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    cards, _, diagnostics = scan_image(bgr, 'written')
+    assert diagnostics['cards_accepted'] == 1, diagnostics
+    card = cards[0]
+    crop = cv2.imdecode(np.frombuffer(card['crop_bytes'], np.uint8), cv2.IMREAD_COLOR)
+    assert crop is not None
+    assert crop.shape[0] == 448 and 1448 <= crop.shape[1] <= 1450, crop.shape
+    assert (card['crop_width'], card['crop_height']) == (crop.shape[1], 448)
+    # Keep the candidate visible; do not force automatic grading when the
+    # independently trained generic digit model disagrees.
+    assert card['value'] == '3' or card['suggested'] == '3'
+    assert card['evidence']['card_id'] == 2
+
+
+def test_multi_card_crop_keeps_photographed_pixel_scale():
+    image = synthetic_photo('written')
+    cards, _, diagnostics = scan_image(image, 'written')
+    assert diagnostics['cards_accepted'] == 4, diagnostics
+    for card in cards:
+        crop = cv2.imdecode(np.frombuffer(card['crop_bytes'], np.uint8), cv2.IMREAD_COLOR)
+        assert crop is not None
+        # Each card is about 1120 px wide in this photograph; the preview must
+        # not be resized to 1200 px or to the 1500 px canonical drawing raster.
+        assert 850 <= crop.shape[1] <= 1150, crop.shape
+        assert 250 <= crop.shape[0] <= 360, crop.shape
+        assert abs(crop.shape[1] / crop.shape[0] - 1450 / 448) < 0.05
+
+
+def test_camera_like_perspective_lighting_and_jpeg_scan():
+    image = synthetic_photo('written')
+    h, w = image.shape[:2]
+    source = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
+    target = np.float32([[120, 90], [w - 170, 15], [w - 25, h - 90], [40, h - 35]])
+    transform = cv2.getPerspectiveTransform(source, target)
+    photographed = cv2.warpPerspective(image, transform, (w, h),
+                                         flags=cv2.INTER_LINEAR, borderValue=(190, 190, 190))
+    yy, xx = np.mgrid[0:h, 0:w]
+    illumination = (0.76 + 0.24 * (xx / w)) * (0.92 + 0.08 * (yy / h))
+    photographed = np.clip(photographed.astype(np.float32) * illumination[..., None] + 8,
+                           0, 255).astype(np.uint8)
+    ok, encoded = cv2.imencode('.jpg', photographed, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    assert ok
+    photographed = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+    cards, _, diagnostics = scan_image(photographed, 'written')
+    assert diagnostics['cards_accepted'] == 4, diagnostics
+    expected = {1: '4', 2: '3', 3: '4', 4: '4'}
+    observed = {c['id']: (c['value'] or c['suggested']) for c in cards}
+    assert observed == expected
+    assert all(c['value'] == expected[c['id']] for c in cards if c['status'] == 'auto')
+    assert all(c['evidence']['card_id'] == c['id'] for c in cards)
+    assert diagnostics['timings_ms']['total'] > 0
+
+
+def test_anisotropic_photo_dimensions_are_not_ratio_rejected():
+    image = cv2.resize(synthetic_photo('mcq'), (3250, 1580), interpolation=cv2.INTER_LINEAR)
+    cards, _, diagnostics = scan_image(image, 'mcq')
+    assert diagnostics['cards_accepted'] == 4, diagnostics
+    assert {c['id']: c['value'] for c in cards} == {1: 'C', 2: 'A', 3: 'C', 4: 'B'}
+
+
+def test_low_confidence_tesseract_remains_teacher_review(monkeypatch):
+    import ocr
+    monkeypatch.setattr(ocr, '_ink_roi', lambda image: (np.full((120, 100), 255, np.uint8), 0.01))
+    monkeypatch.setattr(ocr, '_svm_digit', lambda crop: None)
+    monkeypatch.setattr(ocr, '_tesseract_candidates', lambda crop, psm=8, threshold=True: [('3', 52.0)])
+    result = ocr.read_numeric(np.full((120, 100), 255, np.uint8))
+    assert result['value'] is None
+    assert result['suggested'] == '3'
+    assert result['status'] == 'review'
+
+
+def test_conflicting_ocr_candidates_remain_teacher_review(monkeypatch):
+    import ocr
+    monkeypatch.setattr(ocr, '_ink_roi', lambda image: (np.full((120, 100), 255, np.uint8), 0.01))
+    monkeypatch.setattr(ocr, '_svm_digit', lambda crop: None)
+    def fake(crop, psm=8, threshold=True):
+        return {8: [('3', 87.0)], 13: [('8', 86.0)], 10: [('1', 70.0)]}[psm]
+    monkeypatch.setattr(ocr, '_tesseract_candidates', fake)
+    result = ocr.read_numeric(np.full((120, 100), 255, np.uint8))
+    assert result['value'] is None
+    assert result['status'] == 'review'
+
+
+def test_empty_answer_is_not_automatically_graded():
+    from ocr import read_numeric
+    result = read_numeric(np.full((448, 1450), 255, np.uint8))
+    assert result['value'] is None
+    assert result['status'] == 'review'
+    assert result['suggested'] is None
+
+
+def test_written_cards_rotated_90_degrees_keep_answer_orientation():
+    image = np.asarray(render_card(2, written='3'))
+    bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+    rotated = cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE)
+    cards, _, diagnostics = scan_image(rotated, 'written')
+    assert diagnostics['cards_accepted'] == 1, diagnostics
+    assert cards[0]['id'] == 2
+    assert cards[0]['value'] == '3' or cards[0]['suggested'] == '3'
+    assert cards[0]['evidence']['card_id'] == 2
+
+
+def test_scan_response_reports_timings_and_native_crop_metadata(client):
+    ot, st = roles(client)
+    assert client.post('/api/question', headers=token(ot), json={'id': 'math'}).status_code == 200
+    raw = jpeg_bytes(synthetic_photo('written'), quality=90, max_width=2800)
+    response = client.post('/api/scan', headers=token(st),
+                           files={'photo': ('showcase.jpg', raw, 'image/jpeg')})
+    assert response.status_code == 200, response.text
+    timings = response.json()['diagnostics']['timings_ms']
+    for key in ('upload_read', 'decode', 'scan_and_ocr', 'overlay_encode', 'server_total'):
+        assert key in timings and timings[key] >= 0
+    crop_response = client.get('/api/crop/2', headers=token(ot))
+    assert crop_response.status_code == 200
+    assert int(crop_response.headers['X-Image-Width']) > 0
+    assert int(crop_response.headers['X-Image-Height']) > 0
+    assert crop_response.headers['X-Image-Transform'] == 'perspective-crop-photo-scale'
+
+
+def test_ocr_batch_provenance_preserves_non_sorted_card_ids(monkeypatch):
+    import ocr
+    monkeypatch.setattr(ocr, '_ink_roi', lambda image: (np.full((120, 100), 255, np.uint8), 0.01))
+    monkeypatch.setattr(ocr, '_svm_digit', lambda crop: None)
+    monkeypatch.setattr(ocr, '_tesseract_candidates', lambda crop, psm=8, threshold=True: [])
+    results = ocr.read_numeric_batch([
+        (42, np.zeros((120, 100), np.uint8)),
+        (7, np.zeros((120, 100), np.uint8)),
+    ])
+    assert [r['evidence']['card_id'] for r in results] == [42, 7]
+    assert all(r['status'] == 'review' for r in results)
+
+
+def test_svm_disagreement_keeps_candidate_for_teacher_review(monkeypatch):
+    import ocr
+    monkeypatch.setattr(ocr, '_ink_roi', lambda image: (np.full((150, 120), 255, np.uint8), 0.02))
+    monkeypatch.setattr(ocr, '_svm_digit', lambda crop: '7')
+    monkeypatch.setattr(ocr, '_tesseract_candidates', lambda crop, psm=8, threshold=True: [('3', 96.0)])
+    result = ocr.read_numeric_batch([(2, np.zeros((150, 120), np.uint8))])[0]
+    assert result['value'] is None
+    assert result['suggested'] == '3'
+    assert result['status'] == 'review'
+    assert result['method'] == 'classifier disagreement'
+    evidence = result['evidence']
+    assert evidence['card_id'] == 2
+    assert evidence['svm_prediction'] == '7'
+    assert [x['best']['text'] for x in evidence['tesseract_observations']] == ['3', '3', '3']
+    assert 'correlated observations' in evidence['independence_note']
+
+
+def test_low_confidence_is_not_accepted_even_when_svm_agrees(monkeypatch):
+    import ocr
+    monkeypatch.setattr(ocr, '_ink_roi', lambda image: (np.full((150, 120), 255, np.uint8), 0.02))
+    monkeypatch.setattr(ocr, '_svm_digit', lambda crop: '4')
+    monkeypatch.setattr(ocr, '_tesseract_candidates', lambda crop, psm=8, threshold=True: [('4', 4.0)])
+    result = ocr.read_numeric(np.zeros((150, 120), np.uint8))
+    assert result['value'] is None
+    assert result['suggested'] == '4'
+    assert result['status'] == 'review'
+    assert result['evidence']['decision'].startswith('review:')
+
+
+def test_correlated_tesseract_passes_do_not_auto_accept_without_svm(monkeypatch):
+    import ocr
+    monkeypatch.setattr(ocr, '_get_svm', lambda: None)
+    monkeypatch.setattr(ocr, '_ink_roi', lambda image: (np.full((150, 120), 255, np.uint8), 0.02))
+    monkeypatch.setattr(ocr, '_svm_digit', lambda crop: None)
+    monkeypatch.setattr(ocr, '_tesseract_candidates', lambda crop, psm=8, threshold=True: [('4', 96.0)])
+    result = ocr.read_numeric_batch([(1, np.zeros((150, 120), np.uint8))])[0]
+    assert result['value'] is None
+    assert result['suggested'] == '4'
+    assert result['status'] == 'review'
+    assert result['method'] == 'low-confidence OCR'
+    assert result['evidence']['decision'].startswith('review:')
+
+
+def test_scan_evidence_ids_match_sorted_card_results():
+    cards, _, diagnostics = scan_image(synthetic_photo('written'), 'written')
+    assert diagnostics['cards_accepted'] == 4
+    assert [card['id'] for card in cards] == [1, 2, 3, 4]
+    for card in cards:
+        evidence = card['evidence']
+        assert evidence['card_id'] == card['id']
+        assert evidence['glyph_crop_shape']
+        assert evidence['tesseract_observations']
+        assert 'not calibrated on EasyCheck camera crops' in evidence['svm_training_domain']
+
+# EASYCHECK_PIPELINE_REGRESSION_TESTS_V4

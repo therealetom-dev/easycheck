@@ -193,8 +193,10 @@ def select(info:Select,request:Request):
         return {'ok':True,'question':QUESTION[info.id]}
 
 
-def process_capture(image,token,origin='photo'):
+# EASYCHECK_TIMED_API_V4
+def process_capture(image, token, origin='photo', decode_ms=0.0, upload_read_ms=0.0):
     global _seq,_last_scan,_last_overlay,_capture_id
+    request_started=time.perf_counter()
     with _lock:
         actual=next((k for k,v in _roles.items() if v and secrets.compare_digest(v,token)),None)
         if actual!='scanner':
@@ -204,8 +206,12 @@ def process_capture(image,token,origin='photo'):
     if not qid:
         error('Select a question on the output device first.',409)
     try:
+        scan_started=time.perf_counter()
         cards,overlay,diagnostics=scan_image(image,QUESTION[qid]['type'])
+        scan_ms=(time.perf_counter()-scan_started)*1000.0
+        encode_started=time.perf_counter()
         jpeg=jpeg_bytes(overlay,quality=76,max_width=1400)
+        overlay_encode_ms=(time.perf_counter()-encode_started)*1000.0
     except (cv2.error,ValueError,PhotoError) as e:
         error('Image processing failed: '+str(e),422)
     with _lock:
@@ -219,17 +225,29 @@ def process_capture(image,token,origin='photo'):
                  'grade':grade(obs['value'],obs['status'],qid),
                  'source':'automatic scan' if obs['status']=='auto' else 'needs teacher review',
                  'note':obs['note'],'updated':int(time.time()),
-                 'method':obs.get('method','bubble analysis')}
+                 'method':obs.get('method','bubble analysis'),
+                 'evidence_summary':obs.get('evidence_summary',''),
+                 'evidence':obs.get('evidence',{})}
             _results[qid][obs['id']]=row
-            _crops[qid][obs['id']]=obs['crop_bytes']
+            _crops[qid][obs['id']]={'data':obs['crop_bytes'],
+                                    'width':int(obs.get('crop_width',0)),
+                                    'height':int(obs.get('crop_height',0))}
             accepted.append({'id':obs['id'],'answer':row['answer'],'status':row['status'],
-                             'suggested':row['suggested']})
+                             'suggested':row['suggested'],
+                             'evidence_summary':row.get('evidence_summary',''),
+                             'evidence':row.get('evidence',{})})
         _capture_id+=1
         _last_overlay=jpeg
         _last_scan={'question_id':qid,'count':len(accepted),'ids':[v['id'] for v in accepted],
                     'markers_found':diagnostics['markers_found'],'notes':diagnostics['notes'],
                     'origin':origin,'at':int(time.time())}
         _seq+=1
+        timings=diagnostics.setdefault('timings_ms',{})
+        timings.update({'upload_read':round(upload_read_ms,1),
+                        'decode':round(decode_ms,1),
+                        'scan_and_ocr':round(scan_ms,1),
+                        'overlay_encode':round(overlay_encode_ms,1),
+                        'server_total':round((time.perf_counter()-request_started)*1000.0 + decode_ms + upload_read_ms,1)})
         return {'ok':True,'cards':accepted,'diagnostics':diagnostics,
                 'capture_id':_capture_id,'question_id':qid}
 
@@ -239,15 +257,19 @@ async def photo_scan(request:Request,photo:Annotated[UploadFile,File()]):
     require(request,'scanner')
     if not photo.filename:
         error('Choose a photo first.')
+    upload_started=time.perf_counter()
     raw=await photo.read(22*1024*1024+1)
+    upload_read_ms=(time.perf_counter()-upload_started)*1000.0
     if len(raw)>22*1024*1024:
         error('Photo exceeds 22 MB. Use a normal JPEG photo.',413)
+    decode_started=time.perf_counter()
     try:
         image=await run_in_threadpool(decode_photo,raw)
     except PhotoError as e:
         error(str(e),422)
+    decode_ms=(time.perf_counter()-decode_started)*1000.0
     token=request.headers['Authorization'][7:]
-    return await run_in_threadpool(process_capture,image,token,'photo')
+    return await run_in_threadpool(process_capture,image,token,'photo',decode_ms,upload_read_ms)
 
 
 @app.post('/api/demo-scan')
@@ -276,10 +298,19 @@ def last_overlay(request:Request):
 def crop(student_id:int,request:Request):
     require(request,'output')
     with _lock:
-        data=_crops.get(_active,{}).get(student_id)
-    if not data:
+        entry=_crops.get(_active,{}).get(student_id)
+    if not entry:
         error('Answer image not found.',404)
-    return StreamingResponse(io.BytesIO(data),media_type='image/jpeg')
+    # Metadata lets the UI prove that this is a true crop at photographed
+    # resolution, even though CSS scales it to fit the dialog.
+    if isinstance(entry,dict):
+        data=entry['data']
+        width=int(entry.get('width',0));height=int(entry.get('height',0))
+    else:  # Compatibility with any pre-upgrade in-memory value.
+        data=entry;width=0;height=0
+    headers={'X-Image-Width':str(width),'X-Image-Height':str(height),
+             'X-Image-Transform':'perspective-crop-photo-scale'}
+    return StreamingResponse(io.BytesIO(data),media_type='image/jpeg',headers=headers)
 
 
 @app.post('/api/correct')
